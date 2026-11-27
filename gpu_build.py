@@ -58,6 +58,84 @@ def gpu_enabled():
     return env_flag("FQ_BUILD_GPU")
 
 
+GPU_BACKENDS = ("cuda", "hip")
+
+
+def gpu_backend():
+    """Return the selected GPU backend; CUDA is the default for existing builds."""
+    backend = os.environ.get("FQ_GPU_BACKEND", "cuda").strip().lower()
+    if backend not in GPU_BACKENDS:
+        raise ValueError(f"FQ_GPU_BACKEND must be one of {GPU_BACKENDS}")
+    return backend
+
+
+def _detect_rocm_root():
+    """Return the ROCm toolkit root for the HIP backend, or None."""
+    for var in ("ROCM_PATH", "HIP_PATH"):
+        root = os.environ.get(var)
+        if root and os.path.isdir(os.path.join(root, "include")):
+            return root
+    hipcc = shutil.which("hipcc")
+    if hipcc:
+        return os.path.dirname(os.path.dirname(os.path.realpath(hipcc)))
+    return None
+
+
+def _hipcc():
+    root = _detect_rocm_root()
+    candidate = Path(root) / "bin/hipcc" if root else None
+    if candidate and candidate.is_file():
+        return str(candidate)
+    raise RuntimeError(
+        "HIP compiler hipcc not found; load the rocm module or set ROCM_PATH. See GPU_INSTALL.md"
+    )
+
+
+def _hip_arch_flags():
+    """Return the --offload-arch flag; FQ_HIP_ARCH has no auto-detected fallback yet."""
+    arch = os.environ.get("FQ_HIP_ARCH")
+    if not arch:
+        raise RuntimeError("FQ_GPU_BACKEND=hip requires FQ_HIP_ARCH, for example gfx950")
+    if not re.fullmatch(r"gfx[0-9]+[a-z0-9:+-]*", arch):
+        raise ValueError("FQ_HIP_ARCH must be an architecture such as gfx950")
+    return [f"--offload-arch={arch}"]
+
+
+def _build_hip_library(output_dir, library_name, sources, label):
+    out = str(Path(output_dir) / library_name)
+    cmd = [
+        _hipcc(),
+        "-shared",
+        "-O3",
+        "-fPIC",
+        "-std=c++17",
+        *_hip_arch_flags(),
+        "-o",
+        out,
+        *[str(ROOT / source) for source in sources],
+    ]
+    print(f"Building {label}: {' '.join(cmd)}")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"{label} build failed:\n{result.stderr}")
+    print(f"Built {out}")
+    return out
+
+
+def _write_hip_kernel_resources(library):
+    """Write kernel_resources.json for a HIP library; per-kernel usage is not extracted yet."""
+    digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
+    record = {
+        "library": Path(library).name,
+        "sha256": digest,
+        "archs": [os.environ["FQ_HIP_ARCH"]],
+        "kernels": [],
+    }
+    target = Path(library).with_name("kernel_resources.json")
+    target.write_text(json.dumps(record, indent=1) + "\n")
+    print(f"Wrote {target}: HIP per-kernel resource usage not yet extracted")
+
+
 def primme_mpi_enabled():
     """GPU includes distributed PRIMME; retain the legacy CPU-PRIMME opt-in."""
     enabled = gpu_enabled()
@@ -578,6 +656,24 @@ def _detect_cuda_link(cuda_root):
     return library_dirs, libraries, extra
 
 
+def _detect_hip_link(rocm_root):
+    """Locate hipBLAS/rocBLAS/the HIP runtime for linking _primme_mpi under HIP."""
+    names = ("hipblas", "rocblas", "amdhip64")
+    libdir = os.path.join(rocm_root, "lib")
+    library_dirs, libraries = [], []
+    for name in names:
+        if glob.glob(os.path.join(libdir, f"lib{name}.so*")):
+            libraries.append(name)
+            if libdir not in library_dirs:
+                library_dirs.append(libdir)
+        else:
+            raise RuntimeError(
+                f"FQ_GPU_BACKEND=hip, but lib{name} was not found under {libdir}. "
+                "Load the rocm module or set ROCM_PATH."
+            )
+    return library_dirs, libraries, []
+
+
 BLAS_SYMBOLS = (
     "dgemm_64_",
     "dscal_64_",
@@ -753,7 +849,7 @@ def _warn_ignored_primme_edits(source):
         )
 
 
-def _primme_build_key(source, cuda_root, blas_path):
+def _primme_build_key(source, cuda_root, blas_path, rocm_root=None):
     digest = hashlib.sha256()
     if not (source / ".git").exists():
         for path in sorted(source.rglob("*")):
@@ -773,7 +869,11 @@ def _primme_build_key(source, cuda_root, blas_path):
         for name in ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS", "CPATH", "FQ_CUDA_MATH_DIR")
     }
     settings.update(
-        cuda_root=cuda_root, blas=blas_path, ilp64=True, revision=PRIMME_REVISION
+        cuda_root=cuda_root,
+        rocm_root=rocm_root,
+        blas=blas_path,
+        ilp64=True,
+        revision=PRIMME_REVISION,
     )
     if sys.platform == "darwin":
         settings["MACOSX_DEPLOYMENT_TARGET"] = os.environ.get(
@@ -788,6 +888,10 @@ def _primme_build_key(source, cuda_root, blas_path):
     if cuda_root:
         settings["cuda_version"] = subprocess.check_output(
             [_nvcc(), "--version"], text=True
+        )
+    if rocm_root:
+        settings["rocm_version"] = subprocess.check_output(
+            [_hipcc(), "--version"], text=True
         )
     digest.update(json.dumps(settings, sort_keys=True).encode())
     return digest.hexdigest()
@@ -814,13 +918,13 @@ def _apply_primme_patches(destination):
         subprocess.check_call(common + [str(patch)])
 
 
-def _resolve_primme_dir(build_temp, cuda_root, blas_path):
+def _resolve_primme_dir(build_temp, cuda_root, blas_path, rocm_root=None):
     source = ROOT / "third-party/primme"
     if not (source / "include/primme.h").is_file():
         raise RuntimeError(
             "PRIMME sources missing. Run git submodule update --init --recursive third-party/primme; see GPU_INSTALL.md"
         )
-    key = _primme_build_key(source, cuda_root, blas_path)
+    key = _primme_build_key(source, cuda_root, blas_path, rocm_root)
     destination = Path(build_temp).resolve() / "primme" / key
     archive = destination / "lib/libprimme.a"
     marker = destination / ".fulqrum-complete"
@@ -855,6 +959,15 @@ def _resolve_primme_dir(build_temp, cuda_root, blas_path):
             "PRIMME_WITH_MAGMA=no",
             "PRIMME_WITH_HIPBLAS=no",
         ]
+    elif rocm_root:
+        # PRIMME includes <hipblas.h> unqualified; this ROCm layout nests it.
+        env["CFLAGS"] += f" -I{rocm_root}/include/hipblas"
+        command += [
+            f"ROCMDIR={rocm_root}",
+            "PRIMME_WITH_HIPBLAS=yes",
+            "PRIMME_WITH_CUDA=no",
+            "PRIMME_WITH_MAGMA=no",
+        ]
     else:
         command += [
             "PRIMME_WITH_CUDA=no",
@@ -870,7 +983,7 @@ def _resolve_primme_dir(build_temp, cuda_root, blas_path):
     return destination
 
 
-def _validate_primme_archive(archive, blas_path, gpu):
+def _validate_primme_archive(archive, blas_path, gpu, backend="cuda"):
     """Link the Fulqrum-built host/GPU solvers against validated ILP64 OpenBLAS."""
     _validate_blas(blas_path)
     archive = Path(archive).resolve()
@@ -899,7 +1012,11 @@ int main(void) {
                     name = re.search(r"fq_\w+", declaration).group()
                     link_flags.append(f"-Wl,-U,_{name}")
     cuda_flags = []
-    if gpu:
+    if gpu and backend == "hip":
+        dirs, libraries, extra = _detect_hip_link(_detect_rocm_root())
+        cuda_flags = [f"-L{directory}" for directory in dirs]
+        cuda_flags += [f"-l{library}" for library in libraries] + extra
+    elif gpu:
         dirs, libraries, extra = _detect_cuda_link(_detect_cuda_root())
         cuda_flags = [f"-L{directory}" for directory in dirs]
         cuda_flags += [f"-l{library}" for library in libraries] + extra
@@ -933,14 +1050,17 @@ int main(void) {
 def prepare_native_build(command):
     """Prepare dependencies, then compile into the setuptools build tree."""
     gpu = gpu_enabled()
+    backend = gpu_backend() if gpu else None
     primme_mpi_enabled()  # Validate legacy flags before any writes.
     if gpu and sys.platform != "linux":
         raise RuntimeError(
             "Fulqrum's GPU build currently supports Linux; see GPU_INSTALL.md"
         )
     blas_path = _detect_blas_link()[2][0]
-    cuda_root = _detect_cuda_root() if gpu else None
-    if gpu:
+    cuda_root = _detect_cuda_root() if gpu and backend == "cuda" else None
+    rocm_root = _detect_rocm_root() if gpu and backend == "hip" else None
+    toolkit = None
+    if gpu and backend == "cuda":
         _nvcc()
         cuda_dirs, cuda_libs, cuda_extra = _detect_cuda_link(cuda_root)
         host_flags = _nvcc_host_compiler_flags()
@@ -963,6 +1083,10 @@ def prepare_native_build(command):
             f"[fulqrum] CUDA {toolkit}: {cuda_root}; targets: {' '.join(targets)}",
             flush=True,
         )
+    elif gpu and backend == "hip":
+        _hipcc()
+        hip_dirs, hip_libs, hip_extra = _detect_hip_link(rocm_root)
+        print(f"[fulqrum] HIP backend; ROCm root: {rocm_root}", flush=True)
     for tool in ("make", "git"):
         if not shutil.which(tool):
             raise RuntimeError(
@@ -972,16 +1096,18 @@ def prepare_native_build(command):
         f"[fulqrum] OpenBLAS ILP64: {blas_path}; build jobs: {build_parallelism()}",
         flush=True,
     )
-    directory = _resolve_primme_dir(command.build_temp, cuda_root, blas_path)
+    directory = _resolve_primme_dir(
+        command.build_temp, cuda_root, blas_path, rocm_root=rocm_root
+    )
     archive = directory / "lib/libprimme.a"
-    _validate_primme_archive(archive, blas_path, gpu)
+    _validate_primme_archive(archive, blas_path, gpu, backend=backend or "cuda")
     for extension in command.extensions:
         if extension.name.endswith("._primme_mpi"):
             extension.include_dirs += [str(directory / "include")]
             extension.extra_objects = [str(archive)]
             extension.extra_link_args += [blas_path]
             extension.runtime_library_dirs = [str(Path(blas_path).parent)]
-            if gpu:
+            if gpu and backend == "cuda":
                 extension.define_macros.append(("FQ_PRIMME_GPU", "1"))
                 extension.include_dirs.append(str(Path(cuda_root) / "include"))
                 math_root = _detect_cuda_math_root(cuda_root)
@@ -993,14 +1119,21 @@ def prepare_native_build(command):
                 extension.runtime_library_dirs += cuda_dirs + [
                     str(Path(path).parent) for path in cuda_extra
                 ]
-    if gpu:
+            elif gpu and backend == "hip":
+                extension.define_macros.append(("FQ_PRIMME_GPU", "1"))
+                extension.include_dirs.append(str(Path(rocm_root) / "include"))
+                extension.library_dirs += hip_dirs
+                extension.libraries += hip_libs
+                extension.extra_link_args += hip_extra
+                extension.runtime_library_dirs += hip_dirs
+    if gpu and backend == "cuda":
         output = Path(command.build_temp).resolve() / "cuda"
         output.mkdir(parents=True, exist_ok=True)
         _build_dist_cuda_lib(output)
         _build_full_strs_cuda_lib(output)
         _build_rdm_cuda_lib(output)
         (output / CUDA_RECORD).write_text(
-            json.dumps({"cuda_toolkit": toolkit}, indent=1) + "\n"
+            json.dumps({"cuda_toolkit": toolkit, "backend": backend}, indent=1) + "\n"
         )
         copies = [
             ("distributed", "libdist_matvec_cuda.so"),
@@ -1022,6 +1155,20 @@ def prepare_native_build(command):
         for extension in command.extensions:
             if extension.name.endswith(".kernel_launch"):
                 extension.library_dirs = [str(output)]
+    elif gpu and backend == "hip":
+        # Kernel libraries are ported to HIP unit by unit in Phase 2;
+        # only the backend record is written here.
+        output = Path(command.build_temp).resolve() / "hip"
+        output.mkdir(parents=True, exist_ok=True)
+        (output / CUDA_RECORD).write_text(
+            json.dumps({"backend": backend}, indent=1) + "\n"
+        )
+        targets = [Path(command.build_lib) / "fulqrum/gpu"]
+        if command.inplace:
+            targets.append(ROOT / "fulqrum/gpu")
+        for target in targets:
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(output / CUDA_RECORD, target / CUDA_RECORD)
 
 
 def prune_inplace_native(extensions):
@@ -1115,15 +1262,17 @@ def gpu_extensions(root, include_dirs, compile_args, link_args, define_macros):
                 extra_link_args_ext=["-Wl,-rpath,$ORIGIN"],
             )
         )
-        exts.append(
-            _ext(
-                f"{root}.gpu.full_strs.kernel_launch",
-                f"{root}/gpu/full_strs/kernel_launch.pyx",
-                library_dirs=[f"{root}/gpu/full_strs"],
-                libraries=[":libfull_strs_cuda.so"],
-                extra_link_args_ext=["-Wl,-rpath,$ORIGIN"],
+        if gpu_backend() != "hip":
+            # full_strs keeps raw CUDA warp primitives; it is not ported to HIP.
+            exts.append(
+                _ext(
+                    f"{root}.gpu.full_strs.kernel_launch",
+                    f"{root}/gpu/full_strs/kernel_launch.pyx",
+                    library_dirs=[f"{root}/gpu/full_strs"],
+                    libraries=[":libfull_strs_cuda.so"],
+                    extra_link_args_ext=["-Wl,-rpath,$ORIGIN"],
+                )
             )
-        )
         exts.append(
             _ext(
                 f"{root}.gpu.rdm.kernel_launch",

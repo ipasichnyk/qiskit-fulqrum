@@ -1,5 +1,5 @@
 diff --git a/src/eigs/auxiliary_eigs_normal.c b/src/eigs/auxiliary_eigs_normal.c
-index 3f04534..96623e9 100644
+index 3f04534..f8d7547 100644
 --- a/src/eigs/auxiliary_eigs_normal.c
 +++ b/src/eigs/auxiliary_eigs_normal.c
 @@ -39,6 +39,7 @@
@@ -14,7 +14,7 @@ index 3f04534..96623e9 100644
        H0 = H; ldH0 = ldH;
     }
  
-+#if defined(USE_HOST) && defined(USE_DOUBLE) && defined(PRIMME_WITH_CUBLAS)
++#if defined(USE_HOST) && defined(USE_DOUBLE) && (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS))
 +   /* FQ_PRIMME_GPU_DENSE moves the dense update to the GPU.
 +    * If the GPU does not do the update, the host does it. */
 +   {
@@ -66,14 +66,14 @@ index 3f04534..96623e9 100644
        }
     }
  
-+#if defined(USE_HOST) && defined(USE_DOUBLE) && defined(PRIMME_WITH_CUBLAS)
++#if defined(USE_HOST) && defined(USE_DOUBLE) && (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS))
 +fq_dense_reduce:; /* The GPU offload goes to this label. */
 +#endif
     /* Reduce and copy back G0 and H0 */
  
     if (ctx.numProcs > 1) {
 diff --git a/src/eigs/ortho.c b/src/eigs/ortho.c
-index 66c0a8c..5abcd83 100644
+index 66c0a8c..1a6472a 100644
 --- a/src/eigs/ortho.c
 +++ b/src/eigs/ortho.c
 @@ -67,6 +67,8 @@
@@ -89,7 +89,7 @@ index 66c0a8c..5abcd83 100644
        }
     }
  
-+#if defined(USE_HOST) && defined(USE_DOUBLE) && defined(PRIMME_WITH_CUBLAS)
++#if defined(USE_HOST) && defined(USE_DOUBLE) && (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS))
 +   /* FQ_PRIMME_GPU_ORTHO moves this panel loop to the GPU.
 +    * The GPU does the work only if W is equal to X and Bo is not NULL. */
 +   /* See fulqrum/gpu/eigensolver/dense_gpu_offload.cpp. */
@@ -133,7 +133,7 @@ index 66c0a8c..5abcd83 100644
  #endif
     }
  
-+#if defined(USE_HOST) && defined(USE_DOUBLE) && defined(PRIMME_WITH_CUBLAS)
++#if defined(USE_HOST) && defined(USE_DOUBLE) && (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS))
 +fq_ortho_reduce:; /* The GPU offload goes to this label. */
 +#endif
     /* B = globalSum(Bo) */

@@ -1,5 +1,5 @@
 diff --git a/src/include/common.h b/src/include/common.h
-index b9335b1..cbe9a64 100644
+index b9335b1..cfe9f20 100644
 --- a/src/include/common.h
 +++ b/src/include/common.h
 @@ -660,7 +660,12 @@ typedef struct primme_context_str {
@@ -7,7 +7,7 @@ index b9335b1..cbe9a64 100644
  
  /* Number of rows processed as once for streaming operation */
 +/* Fulqrum: the GPU path uses tiles of 2^24 rows. A full-length tile uses
-+ * too much memory and makes cudaMemset2D fail at large nLocal. */
++ * too much memory and makes the 2D memset fail at large nLocal. */
 +#define PRIMME_BLOCK_SIZE IMPL(512, 16777216)
 +#ifndef PRIMME_BLOCK_SIZE
  #define PRIMME_BLOCK_SIZE IMPL(512, INT_MAX)
@@ -16,14 +16,14 @@ index b9335b1..cbe9a64 100644
  #ifdef __cplusplus
  #define EXTERN_C extern "C"
 diff --git a/src/linalg/cublas_wrapper.c b/src/linalg/cublas_wrapper.c
-index af1e1e8..153fe76 100644
+index af1e1e8..0d00880 100644
 --- a/src/linalg/cublas_wrapper.c
 +++ b/src/linalg/cublas_wrapper.c
-@@ -113,6 +113,86 @@ static GPUBLAS_SYMBOL(Operation_t) toCublasOperation(const char trans) {
+@@ -113,6 +113,87 @@ static GPUBLAS_SYMBOL(Operation_t) toCublasOperation(const char trans) {
              "Error in " GPU_SELECT("CUDA", "HIP") " function: %d", (int)ret_); \
     }
  
-+#if defined(PRIMME_WITH_CUBLAS) && !defined(CHECK_TEMPLATE)
++#if (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)) && !defined(CHECK_TEMPLATE)
 +/* Fulqrum: use the cuBLAS 64-bit API. The 32-bit API can fail when a
 + * leading dimension is 2^30 or more. */
 +#if defined(CUBLAS_VER_MAJOR) && CUBLAS_VER_MAJOR >= 12
@@ -50,16 +50,17 @@ index af1e1e8..153fe76 100644
 +#define cublasScalEx cublasScalEx_64
 +#endif
 +
-+/* Fulqrum: copy n columns of w bytes with one cudaMemcpy or column by
-+ * column. It returns 0 if the caller must use cudaMemcpy2D. */
-+static int fq_memcpy_cols(cudaError_t *err, void *y, size_t ldy, const void *x,
-+      size_t ldx, size_t w, size_t n, enum cudaMemcpyKind kind) {
++/* Fulqrum: copy n columns of w bytes with one memcpy or column by
++ * column. It returns 0 if the caller must use the 2D copy. */
++static int fq_memcpy_cols(GPU_SYMBOL(Error_t) *err, void *y, size_t ldy,
++      const void *x, size_t ldx, size_t w, size_t n,
++      enum GPU_SYMBOL(MemcpyKind) kind) {
 +   const char *xb = (const char *)x;
 +   char *yb = (char *)y;
 +   size_t j;
 +   int overlap = xb < yb + (ldy * (n - 1) + w) && yb < xb + (ldx * (n - 1) + w);
 +   if (w == ldx && w == ldy && !overlap) {
-+      *err = cudaMemcpy(y, x, w * n, kind);
++      *err = GPU_SYMBOL(Memcpy)(y, x, w * n, kind);
 +      return 1;
 +   }
 +   if (ldx <= (size_t)INT_MAX && ldy <= (size_t)INT_MAX) {
@@ -69,35 +70,35 @@ index af1e1e8..153fe76 100644
 +   if (overlap && (ldx != ldy || (size_t)(xb < yb ? yb - xb : xb - yb) < w)) {
 +      return 0;
 +   }
-+   *err = cudaSuccess;
-+   for (j = 0; j < n && *err == cudaSuccess; j++) {
++   *err = GPU_SYMBOL(Success);
++   for (j = 0; j < n && *err == GPU_SYMBOL(Success); j++) {
 +      size_t c = yb > xb ? n - 1 - j : j;
-+      *err = cudaMemcpy(yb + ldy * c, xb + ldx * c, w, kind);
++      *err = GPU_SYMBOL(Memcpy)(yb + ldy * c, xb + ldx * c, w, kind);
 +   }
 +   return 1;
 +}
 +
-+/* Fulqrum: set n columns of w bytes to zero with one cudaMemset or column
-+ * by column. It returns 0 if the caller must use cudaMemset2D. */
++/* Fulqrum: set n columns of w bytes to zero with one memset or column
++ * by column. It returns 0 if the caller must use the 2D memset. */
 +static int fq_memset_cols(
-+      cudaError_t *err, void *x, size_t ldx, size_t w, size_t n) {
++      GPU_SYMBOL(Error_t) *err, void *x, size_t ldx, size_t w, size_t n) {
 +   size_t j;
 +   if (w == ldx) {
-+      *err = cudaMemset(x, 0, w * n);
++      *err = GPU_SYMBOL(Memset)(x, 0, w * n);
 +      return 1;
 +   }
 +   if (ldx <= (size_t)INT_MAX) {
 +      return 0;
 +   }
-+   *err = cudaSuccess;
-+   for (j = 0; j < n && *err == cudaSuccess; j++) {
-+      *err = cudaMemset((char *)x + ldx * j, 0, w);
++   *err = GPU_SYMBOL(Success);
++   for (j = 0; j < n && *err == GPU_SYMBOL(Success); j++) {
++      *err = GPU_SYMBOL(Memset)((char *)x + ldx * j, 0, w);
 +   }
 +   return 1;
 +}
 +#endif
 +
-+#if defined(PRIMME_WITH_CUBLAS) && !defined(CHECK_TEMPLATE)
++#if (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)) && !defined(CHECK_TEMPLATE)
 +/* Fulqrum: cuBLAS gemv failed (status 13) with 1.1e9 rows, also with the
 + * 64-bit API. Do vector operations in chunks of this number of rows. */
 +#define FQ_CUBLAS_MAX_ROWS ((PRIMME_INT)1 << 29)
@@ -106,53 +107,53 @@ index af1e1e8..153fe76 100644
  #endif /* CUBLAS_WRAPPER_PRIVATE */
  
  STATIC void toCudaDataType(primme_op_datatype xt, void *r) {
-@@ -344,8 +424,20 @@ int Num_set_matrix_Sprimme(HSCALAR *x, PRIMME_INT m, PRIMME_INT n,
+@@ -344,8 +425,20 @@ int Num_set_matrix_Sprimme(HSCALAR *x, PRIMME_INT m, PRIMME_INT n,
     CHKERR(Num_matrix_astype_SHprimme(x, m, n, ldx, PRIMME_OP_HSCALAR,
           (void **)&x0, &ldx0, PRIMME_OP_SCALAR, 1 /* alloc */, 1 /* copy */,
           ctx));
-+#ifdef PRIMME_WITH_CUBLAS
-+   /* Fulqrum: do not use cudaMemcpy2D if the pitch is too large for it. */
-+   cudaError_t fq_e = cudaSuccess;
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
++   /* Fulqrum: do not use the 2D copy if the pitch is too large for it. */
++   GPU_SYMBOL(Error_t) fq_e = GPU_SYMBOL(Success);
 +   if (fq_memcpy_cols(&fq_e, y, sizeof(SCALAR) * ldy, x0, sizeof(SCALAR) * ldx0,
-+             sizeof(SCALAR) * m, n, cudaMemcpyHostToDevice)) {
++             sizeof(SCALAR) * m, n, GPU_SYMBOL(MemcpyHostToDevice))) {
 +      CHKERRCUDA(fq_e);
 +      goto fq_set_copied;
 +   }
 +#endif
     CHKERRCUDA(GPU_SYMBOL(Memcpy2D)(y, sizeof(SCALAR) * ldy, x0, sizeof(SCALAR) * ldx0,
           sizeof(SCALAR) * m, n, GPU_SYMBOL(MemcpyHostToDevice)));
-+#ifdef PRIMME_WITH_CUBLAS
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
 +fq_set_copied:; /* The copy above goes to this label. */
 +#endif
     CHKERRCUDA(GPU_SYMBOL(DeviceSynchronize)());
     if ((XSCALAR *)x != x0) CHKERR(Num_free_SXprimme(x0, ctx));
  
-@@ -379,8 +471,20 @@ int Num_get_matrix_Sprimme(SCALAR *x, PRIMME_INT m, PRIMME_INT n,
+@@ -379,8 +472,20 @@ int Num_get_matrix_Sprimme(SCALAR *x, PRIMME_INT m, PRIMME_INT n,
     CHKERR(Num_matrix_astype_SHprimme(y, m, n, ldy, PRIMME_OP_HSCALAR,
           (void **)&y0, &ldy0, PRIMME_OP_SCALAR, 1 /* alloc */,
           0 /* don't copy */, ctx));
-+#ifdef PRIMME_WITH_CUBLAS
-+   /* Fulqrum: do not use cudaMemcpy2D if the pitch is too large for it. */
-+   cudaError_t fq_e = cudaSuccess;
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
++   /* Fulqrum: do not use the 2D copy if the pitch is too large for it. */
++   GPU_SYMBOL(Error_t) fq_e = GPU_SYMBOL(Success);
 +   if (fq_memcpy_cols(&fq_e, y0, sizeof(SCALAR) * ldy0, x, sizeof(SCALAR) * ldx,
-+             sizeof(SCALAR) * m, n, cudaMemcpyDeviceToHost)) {
++             sizeof(SCALAR) * m, n, GPU_SYMBOL(MemcpyDeviceToHost))) {
 +      CHKERRCUDA(fq_e);
 +      goto fq_get_copied;
 +   }
 +#endif
     CHKERRCUDA(GPU_SYMBOL(Memcpy2D)(y0, sizeof(SCALAR) * ldy0, x, sizeof(SCALAR) * ldx,
           sizeof(SCALAR) * m, n, GPU_SYMBOL(MemcpyDeviceToHost)));
-+#ifdef PRIMME_WITH_CUBLAS
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
 +fq_get_copied:; /* The copy above goes to this label. */
 +#endif
     CHKERRCUDA(GPU_SYMBOL(DeviceSynchronize)());
     CHKERR(Num_matrix_astype_SHprimme(y0, m, n, ldy0, PRIMME_OP_SCALAR,
           (void **)&y, &ldy, PRIMME_OP_HSCALAR, -1 /* destroy */, 1 /* copy */,
-@@ -525,6 +629,59 @@ int Num_gemv_Sprimme(const char *transa, PRIMME_INT m, int n, HSCALAR alpha,
+@@ -525,6 +630,59 @@ int Num_gemv_Sprimme(const char *transa, PRIMME_INT m, int n, HSCALAR alpha,
        return 0;
     }
  
-+#if defined(PRIMME_WITH_CUBLAS) && !defined(USE_COMPLEX)
++#if (defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)) && !defined(USE_COMPLEX)
 +   /* Fulqrum: cuBLAS gemv fails if lda is 2^30 or more (status 13 at nLocal
 +    * 1.1e9, also with the 64-bit API). Use dot and axpy column by column. */
 +   if (lda >= ((PRIMME_INT)1 << 30) && incx == 1 && incy == 1 && n <= 64) {
@@ -186,7 +187,7 @@ index af1e1e8..153fe76 100644
 +   }
 +#endif
 +
-+#ifdef PRIMME_WITH_CUBLAS
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
 +   /* Fulqrum: do the rows in chunks. For op(A)=A' the chunks add into y. */
 +   if (m > FQ_CUBLAS_MAX_ROWS) {
 +      PRIMME_INT i0;
@@ -208,11 +209,11 @@ index af1e1e8..153fe76 100644
  #if defined(USE_HALFCOMPLEX_CUBLAS)
     (void)alpha;
     (void)a;
-@@ -619,6 +776,18 @@ int Num_axpy_Sprimme(PRIMME_INT n, HSCALAR alpha, SCALAR *x, int incx,
+@@ -619,6 +777,18 @@ int Num_axpy_Sprimme(PRIMME_INT n, HSCALAR alpha, SCALAR *x, int incx,
     /* Zero dimension matrix may cause problems */
     if (n == 0) return 0;
  
-+#ifdef PRIMME_WITH_CUBLAS
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
 +   /* Fulqrum: do the entries in chunks. */
 +   if (n > FQ_CUBLAS_MAX_ROWS) {
 +      PRIMME_INT i0;
@@ -227,11 +228,11 @@ index af1e1e8..153fe76 100644
  #if defined(USE_HALFCOMPLEX_CUBLAS)
     (void)alpha;
     (void)x;
-@@ -650,6 +819,19 @@ HSCALAR Num_dot_Sprimme(PRIMME_INT n, SCALAR *x, int incx, SCALAR *y, int incy,
+@@ -650,6 +820,19 @@ HSCALAR Num_dot_Sprimme(PRIMME_INT n, SCALAR *x, int incx, SCALAR *y, int incy,
     /* Zero dimension matrix may cause problems */
     if (n == 0) return 0;
  
-+#ifdef PRIMME_WITH_CUBLAS
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
 +   /* Fulqrum: do the entries in chunks and add the partial results. */
 +   if (n > FQ_CUBLAS_MAX_ROWS) {
 +      HSCALAR fq_sum = 0.0;
@@ -247,11 +248,11 @@ index af1e1e8..153fe76 100644
  #if defined(USE_HALFCOMPLEX_CUBLAS)
     (void)x;
     (void)incx;
-@@ -681,6 +863,18 @@ int Num_scal_Sprimme(PRIMME_INT n, HSCALAR alpha, SCALAR *x, int incx,
+@@ -681,6 +864,18 @@ int Num_scal_Sprimme(PRIMME_INT n, HSCALAR alpha, SCALAR *x, int incx,
     /* Zero dimension matrix may cause problems */
     if (n == 0) return 0;
  
-+#ifdef PRIMME_WITH_CUBLAS
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
 +   /* Fulqrum: do the entries in chunks. */
 +   if (n > FQ_CUBLAS_MAX_ROWS) {
 +      PRIMME_INT i0;
@@ -266,15 +267,15 @@ index af1e1e8..153fe76 100644
  #if defined(USE_HALFCOMPLEX_CUBLAS)
     (void)alpha;
     (void)x;
-@@ -746,6 +940,15 @@ int Num_copy_matrix_Sprimme(SCALAR *x, PRIMME_INT m, PRIMME_INT n,
+@@ -746,6 +941,15 @@ int Num_copy_matrix_Sprimme(SCALAR *x, PRIMME_INT m, PRIMME_INT n,
     if ((x == y && ldx == ldy) || m == 0 || n == 0)
        return 0;
  
-+#ifdef PRIMME_WITH_CUBLAS
-+   /* Fulqrum: do not use cudaMemcpy2D if the pitch is too large for it. */
-+   cudaError_t fq_e = cudaSuccess;
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
++   /* Fulqrum: do not use the 2D copy if the pitch is too large for it. */
++   GPU_SYMBOL(Error_t) fq_e = GPU_SYMBOL(Success);
 +   if (fq_memcpy_cols(&fq_e, y, sizeof(SCALAR) * ldy, x, sizeof(SCALAR) * ldx,
-+             sizeof(SCALAR) * m, n, cudaMemcpyDeviceToDevice)) {
++             sizeof(SCALAR) * m, n, GPU_SYMBOL(MemcpyDeviceToDevice))) {
 +      CHKERRCUDA(fq_e);
 +      return 0;
 +   }
@@ -282,14 +283,14 @@ index af1e1e8..153fe76 100644
     CHKERRCUDA(GPU_SYMBOL(Memcpy2D)(y, sizeof(SCALAR) * ldy, x, sizeof(SCALAR) * ldx,
           sizeof(SCALAR) * m, n, GPU_SYMBOL(MemcpyDeviceToDevice)));
  
-@@ -771,6 +974,15 @@ int Num_zero_matrix_Sprimme(SCALAR *x, PRIMME_INT m, PRIMME_INT n,
+@@ -771,6 +975,15 @@ int Num_zero_matrix_Sprimme(SCALAR *x, PRIMME_INT m, PRIMME_INT n,
     /* Zero dimension matrix may cause problems */
     if (m == 0 || n == 0) return 0;
  
-+#ifdef PRIMME_WITH_CUBLAS
-+   /* Fulqrum: cudaMemset2D fails if the pitch is too large (a restart at
-+    * nLocal of 3e8 failed). Use cudaMemset for these cases. */
-+   cudaError_t fq_e = cudaSuccess;
++#if defined(PRIMME_WITH_CUBLAS) || defined(PRIMME_WITH_HIPBLAS)
++   /* Fulqrum: the 2D memset fails if the pitch is too large (a restart at
++    * nLocal of 3e8 failed). Use a plain memset for these cases. */
++   GPU_SYMBOL(Error_t) fq_e = GPU_SYMBOL(Success);
 +   if (fq_memset_cols(&fq_e, x, sizeof(SCALAR) * ldx, sizeof(SCALAR) * m, n)) {
 +      CHKERRCUDA(fq_e);
 +      return 0;

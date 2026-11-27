@@ -2,7 +2,9 @@
 
 import ctypes
 import importlib.util
+import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -27,6 +29,8 @@ def clear_build_flags(monkeypatch):
         "FQ_DISABLE_DIST_BUILD",
         "FQ_BUILD_PARALLEL",
         "FQ_BLAS_LIB",
+        "FQ_GPU_BACKEND",
+        "FQ_HIP_ARCH",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -40,6 +44,147 @@ def test_cpu_extensions_need_no_native_toolchain(monkeypatch):
     assert not gpu_build.primme_mpi_enabled()
     extensions = gpu_build.gpu_extensions("fulqrum", [], [], [], [])
     assert all(not ext.name.endswith("_primme_mpi") for ext in extensions)
+
+
+def test_gpu_backend_defaults_to_cuda(monkeypatch):
+    monkeypatch.delenv("FQ_GPU_BACKEND", raising=False)
+    assert gpu_build.gpu_backend() == "cuda"
+
+
+@pytest.mark.parametrize("value,expected", [("cuda", "cuda"), ("HIP", "hip")])
+def test_gpu_backend_accepts_known_values(monkeypatch, value, expected):
+    monkeypatch.setenv("FQ_GPU_BACKEND", value)
+    assert gpu_build.gpu_backend() == expected
+
+
+def test_gpu_backend_rejects_unknown_values(monkeypatch):
+    monkeypatch.setenv("FQ_GPU_BACKEND", "sycl")
+    with pytest.raises(ValueError, match="FQ_GPU_BACKEND"):
+        gpu_build.gpu_backend()
+
+
+def test_rocm_root_from_environment_variable(monkeypatch, tmp_path):
+    monkeypatch.delenv("HIP_PATH", raising=False)
+    (tmp_path / "include").mkdir()
+    monkeypatch.setenv("ROCM_PATH", str(tmp_path))
+    assert gpu_build._detect_rocm_root() == str(tmp_path)
+
+
+def test_rocm_root_from_hipcc_on_path(monkeypatch, tmp_path):
+    monkeypatch.delenv("ROCM_PATH", raising=False)
+    monkeypatch.delenv("HIP_PATH", raising=False)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "hipcc").touch()
+    monkeypatch.setattr(gpu_build.shutil, "which", lambda name: str(bindir / "hipcc"))
+    assert gpu_build._detect_rocm_root() == str(tmp_path)
+
+
+def test_rocm_root_missing_returns_none(monkeypatch):
+    monkeypatch.delenv("ROCM_PATH", raising=False)
+    monkeypatch.delenv("HIP_PATH", raising=False)
+    monkeypatch.setattr(gpu_build.shutil, "which", lambda name: None)
+    assert gpu_build._detect_rocm_root() is None
+
+
+def test_hipcc_not_found_raises_with_guidance(monkeypatch):
+    monkeypatch.setattr(gpu_build, "_detect_rocm_root", lambda: None)
+    with pytest.raises(RuntimeError, match="hipcc not found"):
+        gpu_build._hipcc()
+
+
+def test_hip_arch_flag_is_required(monkeypatch):
+    monkeypatch.delenv("FQ_HIP_ARCH", raising=False)
+    with pytest.raises(RuntimeError, match="FQ_HIP_ARCH"):
+        gpu_build._hip_arch_flags()
+
+
+def test_hip_arch_flag_is_validated(monkeypatch):
+    monkeypatch.setenv("FQ_HIP_ARCH", "sm_90")
+    with pytest.raises(ValueError, match="gfx950"):
+        gpu_build._hip_arch_flags()
+
+
+def test_hip_arch_flag_accepts_gfx_target(monkeypatch):
+    monkeypatch.setenv("FQ_HIP_ARCH", "gfx950")
+    assert gpu_build._hip_arch_flags() == ["--offload-arch=gfx950"]
+
+
+@pytest.mark.skipif(shutil.which("hipcc") is None, reason="hipcc not available")
+def test_gpu_extensions_skip_full_strs_under_hip(monkeypatch):
+    monkeypatch.setenv("FQ_BUILD_GPU", "1")
+    monkeypatch.setenv("FQ_GPU_BACKEND", "hip")
+    extensions = gpu_build.gpu_extensions("fulqrum", [], [], [], [])
+    names = {extension.name for extension in extensions}
+    assert "fulqrum.gpu.full_strs.kernel_launch" not in names
+    assert "fulqrum.gpu.distributed.kernel_launch" in names
+    assert "fulqrum.gpu.rdm.kernel_launch" in names
+
+
+def test_primme_mpi_links_against_hipblas_under_hip(monkeypatch, tmp_path):
+    monkeypatch.setenv("FQ_BUILD_GPU", "1")
+    monkeypatch.setenv("FQ_GPU_BACKEND", "hip")
+    monkeypatch.setattr(gpu_build.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(gpu_build, "_detect_rocm_root", lambda: "/rocm")
+    monkeypatch.setattr(gpu_build, "_hipcc", lambda: "/rocm/bin/hipcc")
+    monkeypatch.setattr(
+        gpu_build,
+        "_detect_hip_link",
+        lambda rocm_root: (
+            [f"{rocm_root}/lib"],
+            ["hipblas", "rocblas", "amdhip64"],
+            [],
+        ),
+    )
+    monkeypatch.setattr(gpu_build, "_detect_blas_link", lambda: (None, None, ["blas.so"]))
+    archive = tmp_path / "lib/libprimme.a"
+    archive.parent.mkdir(parents=True)
+    archive.touch()
+    monkeypatch.setattr(
+        gpu_build, "_resolve_primme_dir", lambda *a, **k: tmp_path
+    )
+    monkeypatch.setattr(gpu_build, "_validate_primme_archive", Mock())
+    extension = SimpleNamespace(
+        name="fulqrum.gpu.eigensolver._primme_mpi",
+        include_dirs=[],
+        extra_objects=[],
+        extra_link_args=[],
+        runtime_library_dirs=[],
+        define_macros=[],
+        library_dirs=[],
+        libraries=[],
+    )
+    command = SimpleNamespace(
+        extensions=[extension],
+        build_temp=str(tmp_path / "build"),
+        build_lib=str(tmp_path / "build_lib"),
+        inplace=False,
+    )
+    gpu_build.prepare_native_build(command)
+    assert extension.libraries == ["hipblas", "rocblas", "amdhip64"]
+    assert extension.library_dirs == ["/rocm/lib"]
+    assert ("FQ_PRIMME_GPU", "1") in extension.define_macros
+    record = json.loads(
+        (tmp_path / "build_lib/fulqrum/gpu" / gpu_build.CUDA_RECORD).read_text()
+    )
+    assert record == {"backend": "hip"}
+
+
+def test_hip_library_builds_for_gfx950_and_writes_kernel_resources(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(gpu_build, "ROOT", tmp_path)
+    monkeypatch.setenv("FQ_HIP_ARCH", "gfx950")
+    (tmp_path / "smoke.cu").write_text(
+        '#include "hip/hip_runtime.h"\n'
+        "extern \"C\" __global__ void fq_smoke_kernel(int *out) { out[0] = 1; }\n"
+    )
+    out = gpu_build._build_hip_library(tmp_path, "libsmoke.so", ["smoke.cu"], "smoke")
+    gpu_build._write_hip_kernel_resources(out)
+    record = json.loads((tmp_path / "kernel_resources.json").read_text())
+    assert record["library"] == "libsmoke.so"
+    assert record["archs"] == ["gfx950"]
+    assert record["kernels"] == []
 
 
 def test_one_gpu_switch_declares_distributed_solver_without_building(monkeypatch):
