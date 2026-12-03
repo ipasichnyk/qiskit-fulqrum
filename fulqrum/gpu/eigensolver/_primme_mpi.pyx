@@ -53,16 +53,23 @@ cdef extern from *:
                                   double *resNorms, primme_params *primme)
     { return cublas_dprimme(evals, evecs, resNorms, primme); }
     static int fq_primme_gpu_available_(void) { return 1; }
-    /* Must be the SAME libcublas instance the extension
+    /* Must be the SAME BLAS library instance the extension
      * (and the static libprimme.a inside it) calls into. */
-    extern "C" int cublasCreate_v2(void **handle);
-    extern "C" int cublasDestroy_v2(void *handle);
+    #ifdef FQ_GPU_HIP
+    #define FQ_BLAS_CREATE hipblasCreate
+    #define FQ_BLAS_DESTROY hipblasDestroy
+    #else
+    #define FQ_BLAS_CREATE cublasCreate_v2
+    #define FQ_BLAS_DESTROY cublasDestroy_v2
+    #endif
+    extern "C" int FQ_BLAS_CREATE(void **handle);
+    extern "C" int FQ_BLAS_DESTROY(void *handle);
     static void *fq_primme_cublas_create_(void) {
         void *h = 0;
-        return cublasCreate_v2(&h) == 0 ? h : (void *)0;
+        return FQ_BLAS_CREATE(&h) == 0 ? h : (void *)0;
     }
     static int fq_primme_cublas_destroy_(void *h) {
-        return h ? cublasDestroy_v2(h) : 0;
+        return h ? FQ_BLAS_DESTROY(h) : 0;
     }
     extern "C" const char *fq_primme_gpu_last_error(void);
     extern "C" void fq_primme_gpu_last_error_clear(void);
@@ -814,8 +821,8 @@ def eigsh(
     if use_gpu and not fq_primme_gpu_available_():
         raise RuntimeError(
             "GPU PRIMME path requested but this _primme_mpi build lacks "
-            "the cuBLAS backend; rebuild with FQ_BUILD_GPU=1 and a CUDA "
-            "toolkit on PATH."
+            "the cuBLAS/hipBLAS backend; rebuild with FQ_BUILD_GPU=1 and a "
+            "CUDA or ROCm toolchain."
         )
 
     try:
@@ -860,8 +867,8 @@ def eigsh(
                 own_cublas_handle = fq_primme_cublas_create_()
                 if own_cublas_handle == NULL:
                     raise RuntimeError(
-                        "cublasCreate failed while setting up the GPU "
-                        "PRIMME path (no CUDA device visible to this rank?)"
+                        "cublasCreate/hipblasCreate failed while setting up the GPU "
+                        "PRIMME path (no GPU visible to this rank?)"
                     )
                 cublas_handle_slot = <size_t>own_cublas_handle
                 _set_pointer(pp, PRIMME_queue, <void *>&cublas_handle_slot)
