@@ -13,7 +13,7 @@
  */
 #include <algorithm>
 #include <cstdint>
-#include <cuda_runtime.h>
+#include "../device/platform.hpp"
 
 #include "labels.cuh"
 #include "launch.hpp"

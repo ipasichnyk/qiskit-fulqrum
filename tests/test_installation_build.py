@@ -149,7 +149,11 @@ def test_primme_mpi_links_against_hipblas_under_hip(monkeypatch, tmp_path):
         (output / "libdist_matvec_cuda.so").write_bytes(b"lib")
         (output / "kernel_resources.json").write_text("{}")
 
+    def fake_rdm_lib(output):
+        (output / "librdm_cuda.so").write_bytes(b"lib")
+
     monkeypatch.setattr(gpu_build, "_build_hip_dist_lib", fake_dist_lib)
+    monkeypatch.setattr(gpu_build, "_build_hip_rdm_lib", fake_rdm_lib)
     extension = SimpleNamespace(
         name="fulqrum.gpu.eigensolver._primme_mpi",
         include_dirs=[],
@@ -177,6 +181,7 @@ def test_primme_mpi_links_against_hipblas_under_hip(monkeypatch, tmp_path):
     installed = tmp_path / "build_lib/fulqrum/gpu/distributed"
     assert (installed / "libdist_matvec_cuda.so").is_file()
     assert (installed / "kernel_resources.json").is_file()
+    assert (tmp_path / "build_lib/fulqrum/gpu/rdm/librdm_cuda.so").is_file()
 
 
 def test_hip_library_builds_for_gfx950_and_writes_kernel_resources(
@@ -493,6 +498,10 @@ def test_shared_headers_and_kernel_list_build_for_hip(monkeypatch, tmp_path):
         "  o[4] = fq::platform::kMaxSharedBytes;\n"
         "}\n"
     )
-    sources = [str(tmp_path / "headers.cu"), *gpu_build.KERNEL_SOURCES]
+    sources = [
+        str(tmp_path / "headers.cu"),
+        *gpu_build.KERNEL_SOURCES,
+        *gpu_build.RDM_KERNEL_SOURCES,
+    ]
     gpu_build._build_hip_library(tmp_path, "libhip_list.so", sources, "headers")
     assert (tmp_path / "libhip_list.so").is_file()

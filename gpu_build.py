@@ -122,6 +122,12 @@ def _build_hip_library(output_dir, library_name, sources, label):
     return out
 
 
+def _build_hip_rdm_lib(output_dir):
+    _build_hip_library(
+        output_dir, "librdm_cuda.so", RDM_KERNEL_SOURCES, "RDM HIP library"
+    )
+
+
 def _build_hip_dist_lib(output_dir):
     out = _build_hip_library(
         output_dir,
@@ -1177,15 +1183,16 @@ def prepare_native_build(command):
             if extension.name.endswith(".kernel_launch"):
                 extension.library_dirs = [str(output)]
     elif gpu and backend == "hip":
-        # The RDM library joins in units 2i and 2j.
         output = Path(command.build_temp).resolve() / "hip"
         output.mkdir(parents=True, exist_ok=True)
         _build_hip_dist_lib(output)
+        _build_hip_rdm_lib(output)
         (output / CUDA_RECORD).write_text(
             json.dumps({"backend": backend}, indent=1) + "\n"
         )
         copies = [
             ("distributed", "libdist_matvec_cuda.so"),
+            ("rdm", "librdm_cuda.so"),
             ("distributed", "kernel_resources.json"),
             ("", CUDA_RECORD),
         ]
