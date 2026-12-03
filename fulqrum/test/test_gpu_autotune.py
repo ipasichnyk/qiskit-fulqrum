@@ -16,6 +16,7 @@ import json
 import pytest
 
 from fulqrum.gpu import autotune
+from fulqrum.gpu.distributed.aabb_parents import clique_shared_limit
 from fulqrum.gpu.config import GpuConfig, REGISTRY
 
 GB200 = autotune.DeviceFacts(
@@ -424,3 +425,54 @@ def test_static_resolution_still_takes_part_in_the_agreement():
 
     _resolve({"FQ_TUNE": "off"}, agree=agree)
     assert len(calls) == 2 and calls == [None, None]
+
+
+MI355X_PROPERTIES = {
+    "gcnArchName": b"gfx950:sramecc+:xnack-",
+    "l2CacheSize": 4 << 20,
+    "maxSharedMemoryPerMultiProcessor": 160 << 10,
+    "sharedMemPerBlock": 160 << 10,
+    "maxThreadsPerMultiProcessor": 2048,
+}
+MI355X = autotune.hip_device_facts(MI355X_PROPERTIES, "AMD Instinct MI355X", 288 << 30)
+
+
+def test_hip_device_facts_come_from_the_device_properties():
+    assert MI355X.arch == "gfx950"
+    assert MI355X.is_hip
+    assert not GB200.is_hip
+    assert MI355X.shared_per_block_optin == 160 << 10
+    assert MI355X.shared_per_sm == 160 << 10
+
+
+def test_amd_resolves_with_the_matrix_multiply_off_and_no_screen():
+    kernels = autotune.KernelFacts(("gfx950",), (), "test")
+    result = _resolve(device=MI355X, kernels=kernels)
+    assert result.errors == []
+    assert result.value("fp64_mma") is False
+    assert result.value("mma") is False
+    assert result.value("aa_prefetch") is False
+    assert autotune.probe_for(MI355X) is None
+    assert all("AMD" in text for text in result.candidates.values())
+
+
+def test_the_matrix_multiply_is_rejected_on_amd():
+    kernels = autotune.KernelFacts(("gfx950",), (), "test")
+    result = _resolve({"FQ_FP64_MMA": "1"}, device=MI355X, kernels=kernels)
+    assert any("not available on AMD" in error for error in result.errors)
+
+
+def test_an_amd_arch_mismatch_names_the_hip_variable():
+    kernels = autotune.KernelFacts(("gfx942",), (), "test")
+    result = _resolve(device=MI355X, kernels=kernels)
+    assert any("FQ_HIP_ARCH=gfx950" in error for error in result.errors)
+
+
+@pytest.mark.parametrize(
+    "device_limit, expected",
+    [(160 << 10, 160 << 10), (227 << 10, 227 << 10), (256 << 10, 227 << 10)],
+)
+def test_the_clique_shared_limit_is_the_smaller_of_device_and_kernel(
+    device_limit, expected
+):
+    assert clique_shared_limit(device_limit) == expected

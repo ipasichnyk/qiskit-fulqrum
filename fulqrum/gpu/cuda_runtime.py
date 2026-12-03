@@ -38,6 +38,18 @@ def mismatch_error(toolkit, runtime):
     )
 
 
+def backend_mismatch_error(built, runtime_is_hip):
+    """Return a message when CuPy's backend differs from the one Fulqrum was built for."""
+    if (built == "hip") == bool(runtime_is_hip):
+        return None
+    want, have = ("ROCm", "CUDA") if built == "hip" else ("CUDA", "ROCm")
+    return (
+        f"Fulqrum's GPU module was built for {want} but CuPy is a {have} build. "
+        f"Install the {want} CuPy (for ROCm the amd-cupy wheel) or rebuild Fulqrum "
+        f"for {have}. See GPU_INSTALL.md."
+    )
+
+
 def built_version(record=None):
 
     path = RECORD if record is None else Path(record)
@@ -67,6 +79,17 @@ def require_cuda_backend(feature, record=None):
         raise RuntimeError(f"{feature} is not supported on the HIP/ROCm build")
 
 
+def shared_per_block_limit():
+    """Largest shared memory one block can use: the opt-in limit on CUDA, the LDS size on HIP."""
+    import cupy
+
+    device = cupy.cuda.Device()
+    if built_backend() == "hip":
+        properties = cupy.cuda.runtime.getDeviceProperties(device.id)
+        return int(properties["sharedMemPerBlock"])
+    return int(device.attributes["MaxSharedMemoryPerBlockOptin"])
+
+
 def runtime_version():
 
     import cupy
@@ -80,6 +103,14 @@ def check_cuda_runtime():
     global _checked
     if _checked:
         return
+    if RECORD.is_file():
+        import cupy
+
+        error = backend_mismatch_error(
+            built_backend(), getattr(cupy.cuda.runtime, "is_hip", False)
+        )
+        if error is not None:
+            raise RuntimeError(error)
     toolkit = built_version()
     if toolkit is not None:
         error = mismatch_error(toolkit, runtime_version())

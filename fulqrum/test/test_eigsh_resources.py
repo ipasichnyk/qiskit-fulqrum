@@ -24,6 +24,16 @@ from fulqrum.gpu.distributed.local_comm import LocalComm
 from fulqrum.gpu.eigensolver import primme_distributed as pd
 
 
+@pytest.fixture(autouse=True)
+def _cuda_build(monkeypatch, tmp_path):
+    """These tests run the CUDA code paths whatever backend the tree was built for."""
+    from fulqrum.gpu import cuda_runtime
+
+    record = tmp_path / "cuda_build.json"
+    record.write_text('{"backend": "cuda"}')
+    monkeypatch.setattr(cuda_runtime, "RECORD", record)
+
+
 class _Duplicate:
     def __init__(self):
         self.freed = 0
@@ -213,3 +223,15 @@ def test_host_direct_close_reports_a_running_thread():
     direct._thread.start()
     assert direct.close(timeout=0.01) is False and direct._thread is not None
     assert direct.close() is True and direct._thread is None
+
+
+def test_gpu_preconditioner_is_rejected_on_hip(monkeypatch, tmp_path):
+    from fulqrum.gpu import cuda_runtime
+
+    record = tmp_path / "cuda_build.json"
+    record.write_text('{"backend": "hip"}')
+    monkeypatch.setattr(cuda_runtime, "RECORD", record)
+    monkeypatch.setenv("FQ_PRIMME_GPU_PRECOND", "1")
+    H = SimpleNamespace(_comm=LocalComm.create(1)[0])
+    with pytest.raises(RuntimeError, match="FQ_PRIMME_GPU_PRECOND.*HIP"):
+        pd._host_leg_local(H, 3, np.ones(3), None)

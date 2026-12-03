@@ -433,6 +433,7 @@ def _host_leg_local(H, n_local, precond_diag_local, v0_local) -> SolverCallbacks
 
     callbacks = SolverCallbacks(precond_diag_local, v0_local)
     if precond_diag_local is not None and config.read("FQ_PRIMME_GPU_PRECOND"):
+        require_cuda_backend("FQ_PRIMME_GPU_PRECOND")
         import cupy  # noqa: PLC0415
 
         cupy.get_default_memory_pool().free_all_blocks()

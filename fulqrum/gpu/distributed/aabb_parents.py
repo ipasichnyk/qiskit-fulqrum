@@ -20,6 +20,11 @@ CLIQUE_MAX_SHARED_BYTES = 227 * 1024
 CLIQUE_MAX_ORBITALS = 128
 
 
+def clique_shared_limit(device_limit):
+    """Shared bytes the clique kernels may use on a device with this per-block limit."""
+    return min(int(device_limit), CLIQUE_MAX_SHARED_BYTES)
+
+
 def clique_shared_bytes(nmax, eb, tile_rows):
 
     return 4 * (tile_rows * nmax + nmax * eb) * 8
@@ -88,10 +93,10 @@ def validate_clique_plan(
                 errors.append(f"bucket starts {start} decrease")
             elif b + 1 < len(start) and start[b + 1] > start[b]:
                 needed = clique_shared_bytes(nmax, eb, tile_rows)
-                if needed > min(max_shared_bytes, CLIQUE_MAX_SHARED_BYTES):
+                if needed > clique_shared_limit(max_shared_bytes):
                     errors.append(
                         f"bucket {b} needs {needed} bytes of shared memory, more than the "
-                        f"{min(max_shared_bytes, CLIQUE_MAX_SHARED_BYTES)} bytes of the device"
+                        f"{clique_shared_limit(max_shared_bytes)} bytes of the device"
                     )
     if errors:
         raise ValueError(

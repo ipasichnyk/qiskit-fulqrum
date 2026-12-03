@@ -16,8 +16,18 @@ import pytest
 
 cupy = pytest.importorskip("cupy")
 kernel_launch = pytest.importorskip("fulqrum.gpu.distributed.kernel_launch")
+from fulqrum.gpu.cuda_runtime import (  # noqa: E402
+    built_backend,
+    shared_per_block_limit,
+)
+from fulqrum.gpu.distributed.aabb_parents import clique_shared_limit  # noqa: E402
 
 pytestmark = pytest.mark.gpu
+
+# These kernels use NVIDIA PTX `mma.sync`; the AMD MFMA port is Phase 6.
+needs_matrix_cores = pytest.mark.skipif(
+    built_backend() == "hip", reason="the PTX mma kernels have no MFMA port yet"
+)
 
 
 def address(array):
@@ -635,6 +645,7 @@ def run_double_class_case(case, min_size, a_range, beta_slot):
     return outs[0], outs[1], tables.stats
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("min_size", [1, 6, 16])
 @pytest.mark.parametrize("a_range", [(0, 150), (7, 133)])
 def test_beta_doubles_class_kernel_matches_the_csr_kernel(min_size, a_range):
@@ -648,6 +659,7 @@ def test_beta_doubles_class_kernel_matches_the_csr_kernel(min_size, a_range):
     np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * np.abs(want).max())
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_beta_doubles_class_kernel_keeps_a_hidden_nan_out_of_the_output(nan):
     case = double_class_case(np.random.default_rng(61), nan=nan)
@@ -661,6 +673,7 @@ def test_beta_doubles_class_kernel_keeps_a_hidden_nan_out_of_the_output(nan):
     )
 
 
+@needs_matrix_cores
 def test_beta_doubles_class_kernel_ignores_a_nan_outside_the_output_alphas():
     case = double_class_case(np.random.default_rng(63))
     case["x"].reshape(case["n_src"], case["stride"])[:, 140] = np.nan
@@ -742,6 +755,7 @@ def test_double_class_tables_without_residual_edges_build_on_the_device():
     )
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("slab", [64, 100, 512])
 @pytest.mark.parametrize("nan", [None, "hidden", "visible"])
 @pytest.mark.parametrize("leftover", ["sell", "xt"])
@@ -894,7 +908,7 @@ def test_sell_from_csr_matches_the_sell_layout_of_the_tables(xp_name):
 
 def test_alpha_doubles_class_launch_rejects_a_leftover_without_a_slab_identity():
     geometry = (0, 64, 0, 8, 0, 64, 0, 8, 0, 64, 0, 8, 64)
-    with pytest.raises(RuntimeError, match="cudaErrorInvalidValue"):
+    with pytest.raises(RuntimeError, match="(cuda|hip)ErrorInvalidValue"):
         kernel_launch.launch_alpha_doubles_class(
             geometry, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 64, 64, 0, 1, 1, 1, 0
         )
@@ -902,7 +916,7 @@ def test_alpha_doubles_class_launch_rejects_a_leftover_without_a_slab_identity()
 
 def test_alpha_doubles_class_launch_rejects_a_partial_output_range():
     geometry = (0, 64, 0, 8, 0, 64, 0, 8, 4, 60, 0, 8, 64)
-    with pytest.raises(RuntimeError, match="cudaErrorInvalidValue"):
+    with pytest.raises(RuntimeError, match="(cuda|hip)ErrorInvalidValue"):
         kernel_launch.launch_alpha_doubles_class(
             geometry, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 64, 64, 0
         )
@@ -1372,9 +1386,7 @@ def run_clique_case(
     distinct_rows=False,
     panel=False,
 ):
-    shared_limit = min(
-        int(cupy.cuda.Device().attributes["MaxSharedMemoryPerBlockOptin"]), 227 * 1024
-    )
+    shared_limit = clique_shared_limit(shared_per_block_limit())
     kernel_launch.prepare_cross_clique(shared_limit)
     groups = case["groups"]
     device = {
@@ -1468,6 +1480,7 @@ def run_clique_case(
     return cupy.asnumpy(device["out"])
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("mma", [False, True])
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.parametrize("edges_per_batch", [4, 8])
@@ -1485,6 +1498,7 @@ def test_cross_clique_kernel_matches_the_cross_edge_formula(
         )
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("mma", [False, True])
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
@@ -1503,6 +1517,7 @@ def test_cross_clique_kernel_keeps_a_hidden_nan_out_of_the_output(transposed, na
     )
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.parametrize("edges_per_batch", [4, 8])
 @pytest.mark.parametrize("tile_rows", [4, 8, 64])
@@ -1519,6 +1534,7 @@ def test_cross_clique_mma_kernel_with_distinct_rows_matches_the_cross_edge_formu
     np.testing.assert_allclose(out, case["expected"], rtol=1e-13, atol=1e-13 * scale)
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("edges_per_batch", [4, 8])
 @pytest.mark.parametrize("tile_rows", [4, 8, 64])
 def test_cross_clique_panel_kernel_matches_the_cross_edge_formula(
@@ -1542,6 +1558,7 @@ def test_cross_clique_panel_kernel_matches_the_cross_edge_formula(
         )
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_cross_clique_panel_kernel_falls_back_on_a_non_finite_source(nan):
     case = clique_case(np.random.default_rng(95), False, 8, nan=nan, distinct=True)
@@ -1569,9 +1586,7 @@ def test_cross_clique_panel_kernel_falls_back_on_a_non_finite_source(nan):
 def run_lbg_case(case, tile_rows, per_launch=None):
     from fulqrum.gpu.distributed import aabb_lbg
 
-    shared_limit = min(
-        int(cupy.cuda.Device().attributes["MaxSharedMemoryPerBlockOptin"]), 227 * 1024
-    )
+    shared_limit = clique_shared_limit(shared_per_block_limit())
     kernel_launch.prepare_cross_clique(shared_limit)
     groups = case["groups"]
     words, goff, gpair = aabb_lbg.retile(
@@ -1680,6 +1695,7 @@ def run_lbg_case(case, tile_rows, per_launch=None):
     return cupy.asnumpy(device["out"]), int(flag.get()[0])
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("per_launch", [None, 1, 2])
 @pytest.mark.parametrize("tile_rows", [4, 8, 64])
 def test_cross_lbg_matches_the_cross_edge_formula(tile_rows, per_launch):
@@ -1694,6 +1710,7 @@ def test_cross_lbg_matches_the_cross_edge_formula(tile_rows, per_launch):
         )
 
 
+@needs_matrix_cores
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_cross_lbg_falls_back_to_rc_on_a_non_finite_source(nan):
     case = clique_case(np.random.default_rng(98), False, 8, nan=nan, distinct=True)
@@ -1713,11 +1730,10 @@ def test_cross_lbg_falls_back_to_rc_on_a_non_finite_source(nan):
     )
 
 
+@needs_matrix_cores
 def test_cross_clique_gated_launch_adds_only_when_the_flag_is_set():
     case = clique_case(np.random.default_rng(99), False, 8, distinct=True)
-    shared_limit = min(
-        int(cupy.cuda.Device().attributes["MaxSharedMemoryPerBlockOptin"]), 227 * 1024
-    )
+    shared_limit = clique_shared_limit(shared_per_block_limit())
     kernel_launch.prepare_cross_clique(shared_limit)
     groups = case["groups"]
     device = {
@@ -1996,6 +2012,7 @@ def test_cross_direct_gated_launch_adds_only_when_the_flag_is_set():
     )
 
 
+@needs_matrix_cores
 def test_cross_clique_panel_launch_rejects_a_transposed_source():
     case = clique_case(np.random.default_rng(96), True, 8, distinct=True)
     with pytest.raises(RuntimeError):
@@ -2050,7 +2067,7 @@ def test_launch_errors_name_the_cuda_error_and_empty_tiles_launch_nothing(arm):
             )
 
     with pytest.raises(
-        RuntimeError, match=r"kernel launch failed: cudaError\w+ \(\d+\)$"
+        RuntimeError, match=r"kernel launch failed: (cuda|hip)Error\w+ \(\d+\)$"
     ):
         launch(4)
     launch(0)

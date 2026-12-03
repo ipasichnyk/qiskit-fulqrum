@@ -16,6 +16,8 @@ import io
 import numpy as np
 import pytest
 
+from fulqrum.gpu.cuda_runtime import built_backend
+
 from .conftest import gpu_available, make_lih_hsub
 from .test_gpu_logging import logging_state  # noqa: F401
 
@@ -32,7 +34,8 @@ def test_default_runs_are_quiet_and_numerically_correct(
     from fulqrum.gpu import GPUHamiltonian
 
     # Exercise automatically selected optimization paths on a small input.
-    monkeypatch.setenv("FQ_FP64_MMA", "1")
+    mma = "0" if built_backend() == "hip" else "1"  # no FP64 matrix multiply on AMD yet
+    monkeypatch.setenv("FQ_FP64_MMA", mma)
     monkeypatch.setenv("FQ_ARM_TABLE_SOURCE", table_source)
     for name in (
         "FQ_HBM_LOG",

@@ -22,6 +22,7 @@ try:
 except ImportError:
     cupy = None
 
+from fulqrum.gpu.cuda_runtime import built_backend
 from fulqrum.gpu.distributed import _collective as col
 
 
@@ -111,7 +112,8 @@ def test_gpu_eigsh_matches_host_lih(use_precond):
 
 
 def _pageable_memory_access() -> bool:
-    if cupy is None:
+    # The GPU preconditioner (host memory read by kernels) is rejected on HIP builds.
+    if cupy is None or built_backend() == "hip":
         return False
     try:
         runtime = cupy.cuda.runtime

@@ -74,3 +74,20 @@ def test_backend_is_made_once_per_communicator_and_name():
     assert other is not first
     _collective.reset_for_testing()
     other_comm.Free()
+
+
+def test_device_identity_uses_the_uuid_or_falls_back_to_the_pci_bus_id(monkeypatch):
+    import sys
+    import types
+
+    state = {"properties": {"uuid": b"\x01\xab"}}
+    runtime = types.SimpleNamespace(
+        getDevice=lambda: 0,
+        getDeviceProperties=lambda _device: state["properties"],
+        deviceGetPCIBusId=lambda _device: "0000:05:00.0",
+    )
+    cupy = types.SimpleNamespace(cuda=types.SimpleNamespace(runtime=runtime))
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
+    assert _collective.device_identity() == "01ab"
+    state["properties"] = {"name": b"AMD Instinct MI355X"}
+    assert _collective.device_identity() == "0000:05:00.0"

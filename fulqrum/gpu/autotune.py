@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from .config import AUTO, GpuConfig
+from .cuda_runtime import built_backend
 
 FAST_MMA_ARCHS = {
     (
@@ -75,11 +76,17 @@ class DeviceFacts:
     registers_per_sm: int
     max_threads_per_sm: int
     ranks_on_device: int = 1
+    arch_name: str = ""
+
+    @property
+    def is_hip(self) -> bool:
+
+        return bool(self.arch_name)
 
     @property
     def arch(self) -> str:
 
-        return f"sm_{self.capability[0]}{self.capability[1]}"
+        return self.arch_name or f"sm_{self.capability[0]}{self.capability[1]}"
 
 
 @dataclass(frozen=True)
@@ -159,11 +166,13 @@ def device_facts(ranks_on_device: int = 1) -> DeviceFacts:
     import cupy  # noqa: PLC0415
 
     device = cupy.cuda.Device()
-    attributes = device.attributes
     properties = cupy.cuda.runtime.getDeviceProperties(device.id)
     name = properties["name"]
     name = name.decode() if isinstance(name, bytes) else str(name)
     _, total = cupy.cuda.runtime.memGetInfo()
+    if built_backend() == "hip":
+        return hip_device_facts(properties, name, int(total), ranks_on_device)
+    attributes = device.attributes
     capability = str(device.compute_capability)
     return DeviceFacts(
         name=name,
@@ -175,6 +184,26 @@ def device_facts(ranks_on_device: int = 1) -> DeviceFacts:
         registers_per_sm=int(attributes["MaxRegistersPerMultiprocessor"]),
         max_threads_per_sm=int(attributes["MaxThreadsPerMultiProcessor"]),
         ranks_on_device=max(1, int(ranks_on_device)),
+    )
+
+
+def hip_device_facts(
+    properties: Mapping, name: str, total_bytes: int, ranks_on_device: int = 1
+) -> DeviceFacts:
+    """Device facts from the HIP device properties; CuPy's attribute table is wrong on ROCm."""
+    arch = properties["gcnArchName"]
+    arch = arch.decode() if isinstance(arch, bytes) else str(arch)
+    return DeviceFacts(
+        name=name,
+        capability=(0, 0),
+        total_bytes=total_bytes,
+        l2_bytes=int(properties["l2CacheSize"]),
+        shared_per_sm=int(properties["maxSharedMemoryPerMultiProcessor"]),
+        shared_per_block_optin=int(properties["sharedMemPerBlock"]),
+        registers_per_sm=0,  # not used: the register screen is skipped on AMD
+        max_threads_per_sm=int(properties["maxThreadsPerMultiProcessor"]),
+        ranks_on_device=max(1, int(ranks_on_device)),
+        arch_name=arch.split(":")[0],
     )
 
 
@@ -259,6 +288,8 @@ def blocks_per_sm(
 
 def screen(entry: Optional[dict], device: DeviceFacts) -> tuple:
 
+    if device.is_hip:
+        return False, "no register screen on AMD"
     if entry is None:
         return False, "no such instance in kernel_resources.json"
     stores, loads = entry.get("spill_store_bytes"), entry.get("spill_load_bytes")
@@ -348,7 +379,8 @@ def resolve(
     if device is not None and archs and device.arch not in archs:
         result.errors.append(
             f"the kernel library was built for {', '.join(archs)}, not for this {device.arch} "
-            f"device ({device.name}); rebuild with FQ_CUDA_ARCH={device.arch}"
+            f"device ({device.name}); rebuild with "
+            f"{'FQ_HIP_ARCH' if device.is_hip else 'FQ_CUDA_ARCH'}={device.arch}"
         )
     static = tune == "off" or device is None
     mma_fast, mma_source, mma_reason = (
@@ -371,6 +403,11 @@ def resolve(
         return result
     result.choices["fp64_mma"] = Choice(mma_fast, mma_source, mma_reason)
     _resolve_mma_levers(settings, result, tier, mma_fast)
+    if device.is_hip and result.choices["mma"].value:
+        result.errors.append(
+            "the FP64 matrix-multiply kernels are not available on AMD; "
+            "unset FQ_FP64_MMA / FQ_AABB_CLIQUE_USE_FP64_MMA"
+        )
     _resolve_memory(settings, result, tier, device, can_split_diagonal)
     _resolve_kernels(settings, result, device, kernels)
     if agree is not None:
@@ -471,6 +508,8 @@ def _fp64_mma_rule(settings: _Settings, device: DeviceFacts, probe) -> tuple:
     umbrella = settings.config.value("FQ_FP64_MMA")
     if umbrella in ("0", "1"):
         return umbrella == "1", "explicit", "FQ_FP64_MMA"
+    if device.is_hip:
+        return False, "rule", f"{device.arch}: no FP64 matrix-multiply kernels on AMD yet"
     if device.capability in FAST_MMA_ARCHS:
         return True, "table", f"{device.arch}: {FAST_MMA_ARCHS[device.capability]}"
     if probe is None:
@@ -732,7 +771,7 @@ def _resolve_kernels(
 
 def probe_for(device: Optional[DeviceFacts]) -> Optional[Callable[[], tuple]]:
 
-    if device is None or device.capability in FAST_MMA_ARCHS:
+    if device is None or device.is_hip or device.capability in FAST_MMA_ARCHS:
         return None
     return probe_flop_per_byte
 
