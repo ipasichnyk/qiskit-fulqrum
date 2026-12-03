@@ -23,6 +23,7 @@ import numpy as np
 
 from .. import config
 from ..cuda_runtime import require_cuda_backend
+from ..distributed._collective import CCL_BACKENDS
 from ..distributed.rank_agreement import check_same_choice, run_on_every_rank
 
 logger = logging.getLogger(__name__)
@@ -504,8 +505,8 @@ def _host_overlap_mode(H):
     multiple = MPI.Query_thread() == MPI.THREAD_MULTIPLE
     if diagnostics:
         local, reason = False, "matvec diagnostics run MPI collectives"
-    elif backend == "nccl":
-        local, reason = True, "nccl backend"
+    elif backend in CCL_BACKENDS:
+        local, reason = True, f"{backend} backend"
     elif multiple:
         local, reason = True, f"{backend} backend with MPI_THREAD_MULTIPLE"
     else:

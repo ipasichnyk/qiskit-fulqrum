@@ -660,9 +660,9 @@ def _lent_elems(wants, sizes):
 
 def _relay_tiles(cp, comm, backend, acc, tiles, needed, moves, hops, peer):
 
-    from ._collective import BACKEND_NCCL  # noqa: PLC0415
+    from ._collective import CCL_BACKENDS  # noqa: PLC0415
 
-    overlap = acc.moving is not None and getattr(backend, "name", None) == BACKEND_NCCL
+    overlap = acc.moving is not None and getattr(backend, "name", None) in CCL_BACKENDS
     copy_stream = cp.cuda.Stream(non_blocking=True, priority=-1000) if overlap else None
     sizes = [(t[1] - t[0]) * (t[3] - t[2]) for t in tiles]
     me = comm.Get_rank()

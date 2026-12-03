@@ -18,13 +18,15 @@ import os
 
 import numpy as np
 
-from .._collective import BACKEND_NCCL, _Backend, _sync_device
+from .._collective import _Backend, _sync_device, ccl_backend_name
 
 logger = logging.getLogger(__name__)
 
 
 class _NcclBackend(_Backend):
-    name = BACKEND_NCCL
+    @property
+    def name(self):
+        return ccl_backend_name()
 
     _NCCL_DOUBLE = None
     _NCCL_FLOAT = None

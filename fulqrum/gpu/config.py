@@ -77,8 +77,8 @@ FLAGS = (
         TUNABLE,
         "choice",
         "auto",
-        "Transport for distributed GPU vector exchanges. `host_mpi` stages transfers through host memory by default; `cuda_mpi` requires CUDA-aware MPI; `nccl` uses NCCL. `auto` selects NCCL when all ranks support it and have distinct GPUs, otherwise host MPI. Automatic selection does not choose `cuda_mpi`.",
-        choices=("auto", "host_mpi", "cuda_mpi", "nccl"),
+        "Transport for distributed GPU vector exchanges. `host_mpi` stages transfers through host memory by default; `cuda_mpi` requires CUDA-aware MPI; `nccl` uses NCCL (CUDA builds) and `rccl` uses RCCL (ROCm builds). `auto` selects the one of the build when all ranks support it and have distinct GPUs, otherwise host MPI. Automatic selection does not choose `cuda_mpi`.",
+        choices=("auto", "host_mpi", "cuda_mpi", "nccl", "rccl"),
     ),
     _flag(
         "FQ_EXCHANGE",
