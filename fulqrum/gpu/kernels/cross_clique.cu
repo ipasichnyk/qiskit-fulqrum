@@ -13,9 +13,10 @@
  * Modified: descriptive GPU flag and clique names.
  */
 #include <cstdint>
-#include <cuda_runtime.h>
 #include <type_traits>
 
+#include "device/platform.hpp"
+#include "device/ptx.cuh"
 #include "device/warp.cuh"
 #include "formats/clique_word.hpp"
 #include "launch.hpp"
@@ -254,7 +255,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
                 rows[e] = next.row[e];
             }
             const bool not_finite = fq::device::warp_any(next.not_finite);
-            __syncwarp();
+            fq::device::warp_sync();
             if(e0 + EB < group_end)
             {
                 gather_batch<EB, TRANSPOSED>(
@@ -267,7 +268,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
             }
             double acc[EB];
             multiply_batch<NMAX, EB>(acc, c, published, not_finite);
-            __syncwarp();
+            fq::device::warp_sync();
             if(lane < NMAX)
             {
 #pragma unroll
@@ -281,7 +282,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
             }
         }
     }
-    __syncwarp();
+    fq::device::warp_sync();
     if(me.active)
     {
         flush_tile<NMAX, TRANSPOSED>(row_tile,
@@ -295,6 +296,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
     }
 }
 
+#if defined(FQ_HAS_PTX_MMA)
 template <int NMAX, int MT, bool DISTINCT_ROWS>
 __device__ __forceinline__ void add_mma_chunk(double* row_tile,
                                               const double (&y)[MT][2],
@@ -325,7 +327,7 @@ __device__ __forceinline__ void add_mma_chunk(double* row_tile,
                 }
             }
         }
-        __syncwarp();
+        fq::device::warp_sync();
     }
 }
 
@@ -384,7 +386,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
     {
         row_tile[i] = 0.0;
     }
-    __syncwarp();
+    fq::device::warp_sync();
     const auto* words = reinterpret_cast<const unsigned long long*>(tables.edge_words);
     const int stride = geometry.n_alpha_src_compact;
     const int first_group = __ldg(tables.tile_group_offsets + tile);
@@ -438,10 +440,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
 #pragma unroll
                     for(int s = 0; s < kKSteps; ++s)
                     {
-                        asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, "
-                                     "{%2}, {%3}, {%0,%1};"
-                                     : "+d"(y[i][0]), "+d"(y[i][1])
-                                     : "d"(a[i][s]), "d"(b[s]));
+                        fq::device::dmma_m8n8k4(y[i][0], y[i][1], a[i][s], b[s]);
                     }
                 }
             }
@@ -462,8 +461,8 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
 #pragma unroll
                             for(int q = 0; q < 4; ++q)
                             {
-                                const double x = __shfl_sync(0xffffffffu, b[s], 4 * e + q);
-                                const double c = __shfl_sync(0xffffffffu, a[i][s], 4 * g + q);
+                                const double x = fq::device::warp_shfl(b[s], 4 * e + q);
+                                const double c = fq::device::warp_shfl(a[i][s], 4 * g + q);
                                 if(c != 0.0)
                                 {
                                     sum = fma(c, x, sum);
@@ -477,7 +476,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
             add_mma_chunk<NMAX, kMTiles, DISTINCT_ROWS>(row_tile, y, g, t, row_d0, row_d1);
         }
     }
-    __syncwarp();
+    fq::device::warp_sync();
     const CliqueLane me = lane_member(tables, parent_id, lane);
     if(me.active)
     {
@@ -591,7 +590,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
     {
         row_tile[i] = 0.0;
     }
-    __syncwarp();
+    fq::device::warp_sync();
     const int parent_id = __ldg(tables.parent_ids + parent);
     const int first = __ldg(tables.parent_offsets + parent_id);
     const int count = __ldg(tables.parent_offsets + parent_id + 1) - first;
@@ -656,8 +655,8 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
                     b[2 * h + 1] = v.y;
                 }
 
-                const unsigned long long w0 = __shfl_sync(0xffffffffu, word, 8 * t);
-                const unsigned long long w1 = __shfl_sync(0xffffffffu, word, 8 * t + 4);
+                const unsigned long long w0 = fq::device::warp_shfl(word, 8 * t);
+                const unsigned long long w1 = fq::device::warp_shfl(word, 8 * t + 4);
                 const int row0 = e0 + 2 * t < end ? clique::tile_word_row(w0) : -1;
                 const int row1 = e0 + 2 * t + 1 < end ? clique::tile_word_row(w1) : -1;
                 const long long sign0 = (long long)(w0 & clique::kSignBit);
@@ -672,16 +671,10 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
 #pragma unroll
                         for(int s = 0; s < KS; s += 2)
                         {
-                            asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, "
-                                         "{%2}, {%3}, {%0,%1};"
-                                         : "+d"(y0), "+d"(y1)
-                                         : "d"(a[i][s]), "d"(b[s]));
+                            fq::device::dmma_m8n8k4(y0, y1, a[i][s], b[s]);
                             if(s + 1 < KS)
                             {
-                                asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 "
-                                             "{%0,%1}, {%2}, {%3}, {%0,%1};"
-                                             : "+d"(z0), "+d"(z1)
-                                             : "d"(a[i][s + 1]), "d"(b[s + 1]));
+                                fq::device::dmma_m8n8k4(z0, z1, a[i][s + 1], b[s + 1]);
                             }
                         }
                         y0 += z0;
@@ -692,10 +685,7 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
 #pragma unroll
                         for(int s = 0; s < KS; ++s)
                         {
-                            asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, "
-                                         "{%2}, {%3}, {%0,%1};"
-                                         : "+d"(y0), "+d"(y1)
-                                         : "d"(a[i][s]), "d"(b[s]));
+                            fq::device::dmma_m8n8k4(y0, y1, a[i][s], b[s]);
                         }
                     }
                     const int m = 8 * i + g;
@@ -713,14 +703,14 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
                         }
                     }
                 }
-                __syncwarp();
+                fq::device::warp_sync();
                 word = next;
             }
             e0 = end;
             end = next_end;
         }
     }
-    __syncwarp();
+    fq::device::warp_sync();
     const CliqueLane me = lane_member(tables, parent_id, lane);
     if(me.active)
     {
@@ -779,6 +769,7 @@ int with_panel_instance(const int bucket, F f)
         return int(cudaErrorInvalidValue);
     }
 }
+#endif // FQ_HAS_PTX_MMA
 
 template <typename F>
 int with_clique_instance(const int bucket,
@@ -791,6 +782,7 @@ int with_clique_instance(const int bucket,
     const auto pick = [&](auto nmax) {
         constexpr int NMAX = decltype(nmax)::value;
         const auto mma_for = [&](auto eb) {
+#if defined(FQ_HAS_PTX_MMA)
             constexpr int EB = decltype(eb)::value;
             if(distinct_rows)
             {
@@ -799,6 +791,10 @@ int with_clique_instance(const int bucket,
             }
             return transposed ? f(cross_clique_mma_kernel<NMAX, EB, true, false>, NMAX)
                               : f(cross_clique_mma_kernel<NMAX, EB, false, false>, NMAX);
+#else
+            (void)eb;
+            return int(cudaErrorInvalidValue);
+#endif
         };
         if(edges_per_batch == 4)
         {
@@ -856,6 +852,12 @@ extern "C"
                 {
                     for(const bool mma : {false, true})
                     {
+#if !defined(FQ_HAS_PTX_MMA)
+                        if(mma)
+                        {
+                            continue;
+                        }
+#endif
                         for(const bool distinct_rows : {false, true})
                         {
                             const int status = with_clique_instance(
@@ -878,6 +880,7 @@ extern "C"
                     }
                 }
             }
+#if defined(FQ_HAS_PTX_MMA)
             const int status = with_panel_instance(bucket, [&](auto kernel, auto, int, int) {
                 return int(cudaFuncSetAttribute(
                     kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_bytes));
@@ -886,6 +889,7 @@ extern "C"
             {
                 return status;
             }
+#endif
         }
         return int(cudaSuccess);
     }
@@ -895,6 +899,13 @@ extern "C"
                                      const FqCrossCliqueTables* tables,
                                      void* stream)
     {
+#if !defined(FQ_HAS_PTX_MMA)
+        (void)geometry;
+        (void)vectors;
+        (void)tables;
+        (void)stream;
+        return int(cudaErrorInvalidValue);
+#else
 
         const long long jobs = (long long)tables->num_parents * tables->num_tiles;
         if(jobs <= 0)
@@ -922,6 +933,7 @@ extern "C"
                          static_cast<cudaStream_t>(stream)>>>(*geometry, *vectors, *tables);
                 return int(cudaGetLastError());
             });
+#endif
     }
 
     int fq_launch_cross_clique_pack(const FqTileGeometry* geometry,
@@ -929,7 +941,13 @@ extern "C"
                                     const FqCrossCliqueTables* tables,
                                     void* stream)
     {
-
+#if !defined(FQ_HAS_PTX_MMA)
+        (void)geometry;
+        (void)vectors;
+        (void)tables;
+        (void)stream;
+        return int(cudaErrorInvalidValue);
+#else
         if(tables->num_parents <= 0 || tables->panel_columns <= 0)
         {
             return int(cudaSuccess);
@@ -946,15 +964,20 @@ extern "C"
             pack<<<pack_grid, 256, 0, cuda_stream>>>(*geometry, vectors->src_in, *tables);
             return int(cudaGetLastError());
         });
+#endif
     }
 
     int fq_cross_clique_panel_row(const int bucket)
     {
         int row = -1;
+#if defined(FQ_HAS_PTX_MMA)
         with_panel_instance(bucket, [&](auto, auto, int, const int width) {
             row = width;
             return int(cudaSuccess);
         });
+#else
+        (void)bucket;
+#endif
         return row;
     }
 
@@ -972,6 +995,12 @@ extern "C"
             static_cast<unsigned int>((jobs + clique::kWarpsPerBlock - 1) / clique::kWarpsPerBlock);
         const auto cuda_stream = static_cast<cudaStream_t>(stream);
         const bool panel = tables->panel != nullptr;
+#if !defined(FQ_HAS_PTX_MMA)
+        if(panel || tables->mma != 0)
+        {
+            return int(cudaErrorInvalidValue);
+        }
+#else
         if(panel)
         {
             if(tables->nonfinite == nullptr || tables->transposed != 0 || tables->mma == 0 ||
@@ -1004,6 +1033,7 @@ extern "C"
                 return status;
             }
         }
+#endif
         return with_clique_instance(
             tables->bucket,
             tables->edges_per_batch,

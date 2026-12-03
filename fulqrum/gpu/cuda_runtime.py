@@ -47,6 +47,20 @@ def built_version(record=None):
         return None
 
 
+def built_backend(record=None):
+
+    path = RECORD if record is None else Path(record)
+    try:
+        return str(json.loads(path.read_text()).get("backend", "cuda"))
+    except (OSError, ValueError, AttributeError):
+        return "cuda"
+
+
+def block_size_multiple(record=None):
+    """Threads per block must be a multiple of this: 64 lanes per AMD wavefront, 32 on NVIDIA."""
+    return 64 if built_backend(record) == "hip" else 32
+
+
 def runtime_version():
 
     import cupy

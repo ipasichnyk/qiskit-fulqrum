@@ -122,6 +122,16 @@ def _build_hip_library(output_dir, library_name, sources, label):
     return out
 
 
+def _build_hip_dist_lib(output_dir):
+    out = _build_hip_library(
+        output_dir,
+        "libdist_matvec_cuda.so",
+        KERNEL_SOURCES,
+        "distributed HIP library",
+    )
+    _write_hip_kernel_resources(out)
+
+
 def _write_hip_kernel_resources(library):
     """Write kernel_resources.json for a HIP library; per-kernel usage is not extracted yet."""
     digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
@@ -508,6 +518,12 @@ def _nvcc_host_compiler_flags():
 
 def _build_kernel_test_lib(output_dir):
     """Compile the GPU kernel-library test kernels into libfq_kernel_tests.so."""
+    if gpu_backend() == "hip":
+        source = os.path.join("fulqrum", "gpu", "kernels", "tests", "primitives_test.cu")
+        _build_hip_library(
+            output_dir, "libfq_kernel_tests.so", [source], "GPU kernel test library"
+        )
+        return
     root = str(ROOT / "fulqrum/gpu/kernels/tests")
     out = str(Path(output_dir) / "libfq_kernel_tests.so")
     cmd = [
@@ -1047,6 +1063,17 @@ int main(void) {
             raise RuntimeError("PRIMME solver link check failed:\n" + result.stderr)
 
 
+def _install_gpu_files(command, output, copies):
+    """Copy built GPU files into the build tree and, for in-place builds, the source tree."""
+    for subdir, name in copies:
+        targets = [Path(command.build_lib) / "fulqrum/gpu" / subdir]
+        if command.inplace:
+            targets.append(ROOT / "fulqrum/gpu" / subdir)
+        for target in targets:
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(output / name, target / name)
+
+
 def prepare_native_build(command):
     """Prepare dependencies, then compile into the setuptools build tree."""
     gpu = gpu_enabled()
@@ -1145,30 +1172,27 @@ def prepare_native_build(command):
             copies.append(("kernels/tests", "libfq_kernel_tests.so"))
         copies.append(("distributed", "kernel_resources.json"))
         copies.append(("", CUDA_RECORD))
-        for subdir, name in copies:
-            targets = [Path(command.build_lib) / "fulqrum/gpu" / subdir]
-            if command.inplace:
-                targets.append(ROOT / "fulqrum/gpu" / subdir)
-            for target in targets:
-                target.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(output / name, target / name)
+        _install_gpu_files(command, output, copies)
         for extension in command.extensions:
             if extension.name.endswith(".kernel_launch"):
                 extension.library_dirs = [str(output)]
     elif gpu and backend == "hip":
-        # Kernel libraries are ported to HIP unit by unit in Phase 2;
-        # only the backend record is written here.
+        # The RDM library joins in units 2i and 2j.
         output = Path(command.build_temp).resolve() / "hip"
         output.mkdir(parents=True, exist_ok=True)
+        _build_hip_dist_lib(output)
         (output / CUDA_RECORD).write_text(
             json.dumps({"backend": backend}, indent=1) + "\n"
         )
-        targets = [Path(command.build_lib) / "fulqrum/gpu"]
-        if command.inplace:
-            targets.append(ROOT / "fulqrum/gpu")
-        for target in targets:
-            target.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(output / CUDA_RECORD, target / CUDA_RECORD)
+        copies = [
+            ("distributed", "libdist_matvec_cuda.so"),
+            ("distributed", "kernel_resources.json"),
+            ("", CUDA_RECORD),
+        ]
+        _install_gpu_files(command, output, copies)
+        for extension in command.extensions:
+            if extension.name.endswith(".kernel_launch"):
+                extension.library_dirs = [str(output)]
 
 
 def prune_inplace_native(extensions):

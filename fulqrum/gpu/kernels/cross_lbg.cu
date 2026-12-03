@@ -13,9 +13,11 @@
  * Modified: descriptive GPU flag and clique names.
  */
 #include <cstdint>
-#include <cuda_runtime.h>
 #include <type_traits>
 
+#include "device/platform.hpp"
+#include "device/ptx.cuh"
+#include "device/warp.cuh"
 #include "formats/clique_word.hpp"
 #include "launch.hpp"
 
@@ -33,13 +35,6 @@ struct LbgPanel
     static constexpr int kRow = 4 * kKSP;
 };
 
-__device__ __forceinline__ void lbg_dmma(double& d0, double& d1, const double a, const double b)
-{
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};"
-                 : "+d"(d0), "+d"(d1)
-                 : "d"(a), "d"(b));
-}
-
 __global__ void __launch_bounds__(256)
     lbg_finite_kernel(const double* __restrict__ source, const long long n, std::int32_t* nonfinite)
 {
@@ -55,6 +50,7 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+#if defined(FQ_HAS_PTX_MMA)
 template <int NMAX>
 __global__ void __launch_bounds__(128)
     lbg_kernel(const __grid_constant__ FqTileGeometry geometry,
@@ -140,7 +136,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
             for(int s = 0; s < KS; ++s)
             {
-                lbg_dmma(y[n][0], y[n][1], b[s], a[n][s]);
+                fq::device::dmma_m8n8k4(y[n][0], y[n][1], b[s], a[n][s]);
             }
             if(exists && lo[n])
             {
@@ -165,6 +161,7 @@ __global__ void __launch_bounds__(128)
         word = next;
     }
 }
+#endif
 
 __global__ void __launch_bounds__(256)
     lbg_unpack_kernel(const __grid_constant__ FqTileGeometry geometry,
@@ -276,8 +273,8 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
 #pragma unroll
             for(int j = i + 1; j < M; ++j)
             {
-                off[q++] = __shfl_sync(0xffffffffu, orb[i], 0) * rsl.orbitals +
-                           __shfl_sync(0xffffffffu, orb[j], 0);
+                off[q++] = fq::device::warp_shfl(orb[i], 0) * rsl.orbitals +
+                           fq::device::warp_shfl(orb[j], 0);
             }
         }
     }
@@ -337,6 +334,7 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
     }
 }
 
+#if defined(FQ_HAS_PTX_MMA)
 template <int NMAX>
 int launch_lbg_bucket(const FqTileGeometry* geometry,
                       const FqVectors* vectors,
@@ -365,6 +363,7 @@ int launch_lbg_bucket(const FqTileGeometry* geometry,
         *geometry, *vectors, *tables, *lbg);
     return int(cudaGetLastError());
 }
+#endif
 
 template <int M>
 int launch_rsl_block(const FqTileGeometry* geometry,
@@ -427,6 +426,12 @@ extern "C"
         {
             return int(cudaErrorInvalidValue);
         }
+#if !defined(FQ_HAS_PTX_MMA)
+        (void)geometry;
+        (void)vectors;
+        (void)stream;
+        return int(cudaErrorInvalidValue);
+#else
         const auto s = static_cast<cudaStream_t>(stream);
         switch(tables->bucket)
         {
@@ -447,6 +452,7 @@ extern "C"
         default:
             return int(cudaErrorInvalidValue);
         }
+#endif
     }
 
     int fq_launch_cross_rsl(const FqTileGeometry* geometry,

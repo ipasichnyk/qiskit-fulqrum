@@ -52,6 +52,7 @@ def library():
     ]
     lib.fq_test_row_accumulator.argtypes = [pointer, pointer, i32, i32, pointer]
     lib.fq_test_warp.argtypes = [pointer, i32, pointer, pointer]
+    lib.fq_test_warp_shuffle.argtypes = [pointer, i32, pointer, pointer, pointer]
     lib.fq_test_tile_geometry_size.restype = ctypes.c_size_t
     lib.fq_test_key_bits.argtypes = [
         pointer,
@@ -191,6 +192,20 @@ def test_warp_any_and_broadcast_see_the_whole_warp(library):
     expected_any = np.array([flags[warps == w].any() for w in warps], dtype=np.int32)
     np.testing.assert_array_equal(cupy.asnumpy(any_out), expected_any)
     np.testing.assert_array_equal(cupy.asnumpy(lane0), flags[warps * 32])
+
+
+def test_warp_shuffles_match_a_scalar_loop_per_32_lanes(library):
+    n = 512
+    values = np.random.default_rng(7).integers(0, 10**6, n).astype(np.int32)
+    d_values = cupy.asarray(values)
+    outs = [cupy.zeros(n, dtype=cupy.int32) for _ in range(3)]
+    run(library.fq_test_warp_shuffle(address(d_values), n, *map(address, outs)))
+    base = np.arange(n) // 32 * 32
+    lane = np.arange(n) % 32
+    down = np.where(lane + 3 < 32, np.arange(n) + 3, np.arange(n))
+    np.testing.assert_array_equal(cupy.asnumpy(outs[0]), values[base + 5])
+    np.testing.assert_array_equal(cupy.asnumpy(outs[1]), values[down])
+    np.testing.assert_array_equal(cupy.asnumpy(outs[2]), values[base + (lane ^ 5)])
 
 
 def test_the_tile_geometry_has_the_layout_of_the_header(library):

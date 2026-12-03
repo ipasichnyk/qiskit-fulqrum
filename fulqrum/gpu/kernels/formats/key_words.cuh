@@ -15,7 +15,9 @@
 
 #include <cstdint>
 
-#if defined(__CUDACC__)
+#include "../device/platform.hpp"
+
+#if defined(FQ_DEVICE_COMPILER)
 #    define FQ_KEY_WORDS_HD __host__ __device__ __forceinline__
 #else
 #    define FQ_KEY_WORDS_HD inline
@@ -39,7 +41,7 @@ struct Key
 
 FQ_KEY_WORDS_HD int popcount64(const std::uint64_t x)
 {
-#if defined(__CUDA_ARCH__)
+#if defined(FQ_DEVICE_PASS)
     return __popcll(x);
 #else
     return __builtin_popcountll(x);
@@ -48,7 +50,7 @@ FQ_KEY_WORDS_HD int popcount64(const std::uint64_t x)
 
 FQ_KEY_WORDS_HD int lowest_bit64(const std::uint64_t x)
 {
-#if defined(__CUDA_ARCH__)
+#if defined(FQ_DEVICE_PASS)
     return __ffsll(static_cast<long long>(x)) - 1;
 #else
     return __builtin_ctzll(x);
