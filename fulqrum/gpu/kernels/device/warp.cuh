@@ -13,14 +13,14 @@
  */
 #pragma once
 
-#include <cooperative_groups.h>
+#include "platform.hpp"
 
 namespace fq::device
 {
 
 __device__ __forceinline__ cooperative_groups::thread_block_tile<32> this_warp()
 {
-    return cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
+    return fq::platform::warp32();
 }
 
 __device__ __forceinline__ bool warp_any(const bool predicate)
@@ -32,6 +32,29 @@ template <typename T>
 __device__ __forceinline__ T warp_broadcast(const T value, const int lane)
 {
     return this_warp().shfl(value, lane);
+}
+
+template <typename T>
+__device__ __forceinline__ T warp_shfl(const T value, const int lane)
+{
+    return fq::platform::shfl(value, lane);
+}
+
+template <typename T>
+__device__ __forceinline__ T warp_shfl_down(const T value, const unsigned int delta)
+{
+    return fq::platform::shfl_down(value, delta);
+}
+
+template <typename T>
+__device__ __forceinline__ T warp_shfl_xor(const T value, const int mask)
+{
+    return fq::platform::shfl_xor(value, mask);
+}
+
+__device__ __forceinline__ void warp_sync()
+{
+    fq::platform::sync_warp();
 }
 
 } // namespace fq::device

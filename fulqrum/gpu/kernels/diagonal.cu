@@ -12,7 +12,7 @@
  * that they have been altered from the originals.
  */
 #include <cstdint>
-#include <cuda_runtime.h>
+#include "device/platform.hpp"
 
 #include "device/tile_index.cuh"
 #include "launch.hpp"

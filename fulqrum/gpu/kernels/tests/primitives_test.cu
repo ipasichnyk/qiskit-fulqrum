@@ -12,10 +12,10 @@
  * that they have been altered from the originals.
  */
 #include <cstdint>
-#include <cuda_runtime.h>
 
 #include "../arms/elements.hpp"
 #include "../device/edge_stream.cuh"
+#include "../device/platform.hpp"
 #include "../device/row_block.cuh"
 #include "../device/tile_index.cuh"
 #include "../device/warp.cuh"
@@ -124,6 +124,23 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+__global__ void __launch_bounds__(kThreads) warp_shuffle_kernel(
+    const int* values, const int n, int* from_lane, int* down, int* exchanged)
+{
+    const std::int64_t i = fq::device::thread_column();
+    const int value = i < n ? values[i] : 0;
+    const int a = fq::device::warp_shfl(value, 5);
+    const int b = fq::device::warp_shfl_down(value, 3u);
+    const int c = fq::device::warp_shfl_xor(value, 5);
+    fq::device::warp_sync();
+    if(i < n)
+    {
+        from_lane[i] = a;
+        down[i] = b;
+        exchanged[i] = c;
+    }
+}
+
 template <int W>
 __global__ void __launch_bounds__(kThreads) key_words_kernel(const std::uint64_t* words,
                                                              const int* low,
@@ -219,6 +236,12 @@ extern "C"
     int fq_test_warp(const int* flags, int n, int* any, int* lane0)
     {
         warp_kernel<<<blocks_for(n), kThreads>>>(flags, n, any, lane0);
+        return int(cudaGetLastError());
+    }
+
+    int fq_test_warp_shuffle(const int* values, int n, int* from_lane, int* down, int* exchanged)
+    {
+        warp_shuffle_kernel<<<blocks_for(n), kThreads>>>(values, n, from_lane, down, exchanged);
         return int(cudaGetLastError());
     }
 

@@ -144,6 +144,12 @@ def test_primme_mpi_links_against_hipblas_under_hip(monkeypatch, tmp_path):
         gpu_build, "_resolve_primme_dir", lambda *a, **k: tmp_path
     )
     monkeypatch.setattr(gpu_build, "_validate_primme_archive", Mock())
+
+    def fake_dist_lib(output):
+        (output / "libdist_matvec_cuda.so").write_bytes(b"lib")
+        (output / "kernel_resources.json").write_text("{}")
+
+    monkeypatch.setattr(gpu_build, "_build_hip_dist_lib", fake_dist_lib)
     extension = SimpleNamespace(
         name="fulqrum.gpu.eigensolver._primme_mpi",
         include_dirs=[],
@@ -168,6 +174,9 @@ def test_primme_mpi_links_against_hipblas_under_hip(monkeypatch, tmp_path):
         (tmp_path / "build_lib/fulqrum/gpu" / gpu_build.CUDA_RECORD).read_text()
     )
     assert record == {"backend": "hip"}
+    installed = tmp_path / "build_lib/fulqrum/gpu/distributed"
+    assert (installed / "libdist_matvec_cuda.so").is_file()
+    assert (installed / "kernel_resources.json").is_file()
 
 
 def test_hip_library_builds_for_gfx950_and_writes_kernel_resources(
@@ -468,3 +477,22 @@ def test_native_cache_tracks_the_macos_deployment_target(monkeypatch, tmp_path):
     first = gpu_build._primme_build_key(source, None, str(blas))
     monkeypatch.setenv("MACOSX_DEPLOYMENT_TARGET", "12.0")
     assert gpu_build._primme_build_key(source, None, str(blas)) != first
+
+
+@pytest.mark.skipif(shutil.which("hipcc") is None, reason="needs a ROCm toolchain")
+def test_shared_headers_and_kernel_list_build_for_hip(monkeypatch, tmp_path):
+    monkeypatch.setenv("FQ_HIP_ARCH", "gfx950")
+    kernels = ROOT / "fulqrum/gpu/kernels"
+    (tmp_path / "headers.cu").write_text(
+        f'#include "{kernels}/device/platform.hpp"\n'
+        f'#include "{kernels}/formats/key_words.cuh"\n'
+        f'#include "{kernels}/arms/elements.hpp"\n'
+        "__global__ void probe(const double *x, unsigned long long *o) {\n"
+        "  o[0] = fq::key_words::popcount64(o[1]) + fq::key_words::lowest_bit64(o[2]);\n"
+        "  o[3] = fq::arms::is_applied_bits(x[0]);\n"
+        "  o[4] = fq::platform::kMaxSharedBytes;\n"
+        "}\n"
+    )
+    sources = [str(tmp_path / "headers.cu"), *gpu_build.KERNEL_SOURCES]
+    gpu_build._build_hip_library(tmp_path, "libhip_list.so", sources, "headers")
+    assert (tmp_path / "libhip_list.so").is_file()

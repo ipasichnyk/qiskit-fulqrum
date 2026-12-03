@@ -15,6 +15,8 @@
 
 #include <cstdint>
 
+#include "../device/platform.hpp"
+
 namespace fq::arms
 {
 
@@ -36,7 +38,7 @@ constexpr bool is_applied(const double element)
     return element > kElementScreen || element < -kElementScreen;
 }
 
-#if defined(__CUDACC__)
+#if defined(FQ_DEVICE_COMPILER)
 
 inline constexpr unsigned long long kElementScreenBits = 0x3D06849B86A12B9Bull;
 inline constexpr unsigned long long kInfinityBits = 0x7FF0000000000000ull;

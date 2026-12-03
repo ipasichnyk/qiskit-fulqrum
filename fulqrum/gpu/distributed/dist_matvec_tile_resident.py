@@ -38,7 +38,7 @@ from ..common.wide import (
     with_words,
 )
 from ..config import GpuConfig, warn_unknown_names
-from ..cuda_runtime import check_cuda_runtime
+from ..cuda_runtime import block_size_multiple, check_cuda_runtime
 from ..logging import format_memory
 from . import _collective
 from .exchange import ExchangeExecutor
@@ -467,10 +467,12 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 f"comm_backend={comm_backend!r} not one of {self._VALID_BACKENDS}"
             )
         tpb = int(threads_per_block)
-        if not (32 <= tpb <= 256 and tpb % 32 == 0):
+        multiple = block_size_multiple()
+        if not (multiple <= tpb <= 256 and tpb % multiple == 0):
             raise ValueError(
-                f"threads_per_block={threads_per_block!r} must be a multiple of 32 "
-                "from 32 to 256 (the arm kernels are built for 256 threads)"
+                f"threads_per_block={threads_per_block!r} must be a multiple of "
+                f"{multiple} from {multiple} to 256 (the arm kernels are built for "
+                "256 threads)"
             )
 
         if comm is None:

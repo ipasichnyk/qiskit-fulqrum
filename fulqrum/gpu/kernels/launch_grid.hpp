@@ -13,7 +13,7 @@
  */
 #pragma once
 
-#include <cuda_runtime.h>
+#include "device/platform.hpp"
 #include <type_traits>
 
 #include "formats/clique_word.hpp"
@@ -25,6 +25,9 @@ namespace fq::launch
 inline constexpr int kArmThreads = 256;
 
 inline constexpr int kCliqueThreads = fq::clique_word::kWarpsPerBlock * 32;
+
+static_assert(kArmThreads % 64 == 0 && kCliqueThreads % 64 == 0,
+              "blocks must hold whole 64-lane wavefronts");
 
 inline dim3 beta_grid(const unsigned int x, const int n_blocks)
 {

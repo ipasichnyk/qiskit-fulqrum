@@ -15,6 +15,8 @@
 
 #include <cstdint>
 
+#include "../device/warp.cuh"
+
 __device__ __forceinline__ std::int64_t
 four_index(const int m, const int p, const int q, const int r, const int s)
 {
@@ -73,7 +75,7 @@ __device__ __forceinline__ double warp_sum(double value)
 #pragma unroll
     for(int offset = 16; offset > 0; offset >>= 1)
     {
-        value += __shfl_down_sync(0xffffffffu, value, offset);
+        value += fq::device::warp_shfl_down(value, offset);
     }
     return value;
 }

@@ -13,6 +13,8 @@
  */
 #include <cstddef>
 
+#include "device/platform.hpp"
+#include "device/ptx.cuh"
 #include "launch.hpp"
 
 extern "C"
@@ -77,6 +79,7 @@ namespace
 constexpr int kProbeChains = 8;
 constexpr int kProbeThreads = 256;
 
+#if defined(FQ_HAS_PTX_MMA)
 __global__ void __launch_bounds__(kProbeThreads) probe_mma_kernel(const int iterations, double* out)
 {
     const int lane = threadIdx.x & 31;
@@ -94,10 +97,7 @@ __global__ void __launch_bounds__(kProbeThreads) probe_mma_kernel(const int iter
 #pragma unroll
         for(int c = 0; c < kProbeChains; ++c)
         {
-            asm volatile(
-                "mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};"
-                : "+d"(y[c][0]), "+d"(y[c][1])
-                : "d"(a), "d"(b));
+            fq::device::dmma_m8n8k4(y[c][0], y[c][1], a, b);
         }
     }
     double sum = 0.0;
@@ -108,6 +108,7 @@ __global__ void __launch_bounds__(kProbeThreads) probe_mma_kernel(const int iter
     }
     out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
+#endif
 
 __global__ void __launch_bounds__(kProbeThreads)
     probe_scalar_kernel(const int iterations, double* out)
@@ -142,6 +143,7 @@ __global__ void __launch_bounds__(kProbeThreads)
     out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
 
+#if defined(FQ_HAS_PTX_MMA)
 __global__ void probe_mma_check_kernel(double* out)
 {
     const int lane = threadIdx.x;
@@ -151,9 +153,7 @@ __global__ void probe_mma_check_kernel(double* out)
     const double b = double((k + 3) * (row + 1) % 5 - 2);
     double y0 = 0.0;
     double y1 = 0.0;
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%0,%1}, {%2}, {%3}, {%0,%1};"
-                 : "+d"(y0), "+d"(y1)
-                 : "d"(a), "d"(b));
+    fq::device::dmma_m8n8k4(y0, y1, a, b);
     double want[2] = {0.0, 0.0};
     for(int j = 0; j < 2; ++j)
     {
@@ -170,6 +170,7 @@ __global__ void probe_mma_check_kernel(double* out)
     out[4 * lane + 2] = want[0];
     out[4 * lane + 3] = want[1];
 }
+#endif
 
 __global__ void __launch_bounds__(kProbeThreads)
     probe_copy_kernel(const double2* in, double2* out, const long long n)
@@ -260,6 +261,14 @@ extern "C"
                           double* copy_bytes,
                           int* exact)
     {
+#if !defined(FQ_HAS_PTX_MMA)
+        (void)iterations;
+        *mma_ms = *scalar_ms = *copy_ms = 1.0f;
+        *flops = 0.0;
+        *copy_bytes = 1.0;
+        *exact = 0;
+        return int(cudaSuccess);
+#else
         int device = 0;
         int sms = 0;
         int l2 = 0;
@@ -335,5 +344,6 @@ extern "C"
         cudaFree(copy_in);
         cudaFree(out);
         return int(status);
+#endif
     }
 }
