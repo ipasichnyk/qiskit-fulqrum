@@ -1154,6 +1154,7 @@ def prepare_native_build(command):
                 ]
             elif gpu and backend == "hip":
                 extension.define_macros.append(("FQ_PRIMME_GPU", "1"))
+                extension.define_macros.append(("FQ_GPU_HIP", "1"))
                 extension.include_dirs.append(str(Path(rocm_root) / "include"))
                 extension.library_dirs += hip_dirs
                 extension.libraries += hip_libs

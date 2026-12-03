@@ -174,6 +174,7 @@ def test_primme_mpi_links_against_hipblas_under_hip(monkeypatch, tmp_path):
     assert extension.libraries == ["hipblas", "rocblas", "amdhip64"]
     assert extension.library_dirs == ["/rocm/lib"]
     assert ("FQ_PRIMME_GPU", "1") in extension.define_macros
+    assert ("FQ_GPU_HIP", "1") in extension.define_macros
     record = json.loads(
         (tmp_path / "build_lib/fulqrum/gpu" / gpu_build.CUDA_RECORD).read_text()
     )
@@ -505,3 +506,23 @@ def test_shared_headers_and_kernel_list_build_for_hip(monkeypatch, tmp_path):
     ]
     gpu_build._build_hip_library(tmp_path, "libhip_list.so", sources, "headers")
     assert (tmp_path / "libhip_list.so").is_file()
+
+
+@pytest.mark.skipif(
+    shutil.which("hipcc") is None or shutil.which("g++") is None,
+    reason="needs a ROCm toolchain and g++",
+)
+@pytest.mark.parametrize(
+    "name",
+    ["dense_gpu_offload", "managed_basis", "host_pinned_basis", "host_spec"],
+)
+def test_eigensolver_sources_compile_under_hip(name):
+    root = gpu_build._detect_rocm_root()
+    source = ROOT / "fulqrum/gpu/eigensolver" / f"{name}.cpp"
+    result = subprocess.run(
+        ["g++", "-std=c++17", "-fopenmp", "-fsyntax-only", "-DFQ_GPU_HIP"]
+        + [f"-I{root}/include", f"-I{root}/include/hipblas", str(source)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

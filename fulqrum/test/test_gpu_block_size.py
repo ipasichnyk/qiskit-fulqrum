@@ -2,7 +2,11 @@ import json
 
 import pytest
 
-from fulqrum.gpu.cuda_runtime import block_size_multiple, built_backend
+from fulqrum.gpu.cuda_runtime import (
+    block_size_multiple,
+    built_backend,
+    require_cuda_backend,
+)
 
 
 def record(tmp_path, content):
@@ -44,3 +48,13 @@ def test_hip_build_rejects_blocks_that_split_a_wavefront(monkeypatch, tmp_path):
             TileGPUResidentHamiltonian(
                 hsub, [], [], threads_per_block=threads, comm_backend="inproc"
             )
+
+
+def test_unsupported_feature_is_rejected_only_on_hip(tmp_path):
+    require_cuda_backend(
+        "FQ_PRIMME_MANAGED_BASIS", record(tmp_path, {"cuda_toolkit": "13.0"})
+    )
+    with pytest.raises(RuntimeError, match="FQ_PRIMME_MANAGED_BASIS.*HIP"):
+        require_cuda_backend(
+            "FQ_PRIMME_MANAGED_BASIS", record(tmp_path, {"backend": "hip"})
+        )

@@ -12,7 +12,8 @@
  * that they have been altered from the originals.
  */
 
-#include <cuda_runtime.h>
+#include "gpu_runtime.hpp"
+
 #include <omp.h>
 
 #include <chrono>

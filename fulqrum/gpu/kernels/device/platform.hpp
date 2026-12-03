@@ -3,12 +3,20 @@
 #include <cstddef>
 
 // FQ_DEVICE_COMPILER: a CUDA or HIP compiler. FQ_DEVICE_PASS: its device pass.
-#if defined(__HIPCC__)
+// FQ_GPU_HIP selects HIP for host-compiled files (set by the build).
+#if defined(__HIPCC__) || defined(FQ_GPU_HIP)
 #    define FQ_PLATFORM_HIP 1
-#    define FQ_DEVICE_COMPILER 1
-#    include <hip/hip_runtime.h>
-#    if defined(__HIP_DEVICE_COMPILE__)
-#        define FQ_DEVICE_PASS 1
+#    if defined(__HIPCC__)
+#        define FQ_DEVICE_COMPILER 1
+#        include <hip/hip_runtime.h>
+#        if defined(__HIP_DEVICE_COMPILE__)
+#            define FQ_DEVICE_PASS 1
+#        endif
+#    else
+#        if !defined(__HIP_PLATFORM_AMD__)
+#            define __HIP_PLATFORM_AMD__ 1
+#        endif
+#        include <hip/hip_runtime_api.h>
 #    endif
 #elif defined(__CUDACC__)
 #    define FQ_PLATFORM_CUDA 1
@@ -54,6 +62,14 @@ inline hipError_t fq_hip_func_set_attribute(Kernel kernel, hipFuncAttribute attr
 #    define cudaDeviceGetAttribute hipDeviceGetAttribute
 #    define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #    define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
+#    define cudaDevAttrPageableMemoryAccess hipDeviceAttributePageableMemoryAccess
+#    define cudaDeviceSynchronize hipDeviceSynchronize
+#    define cudaGetErrorString hipGetErrorString
+#    define cudaMemcpy2D hipMemcpy2D
+#    define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#    define cudaHostRegister hipHostRegister
+#    define cudaHostUnregister hipHostUnregister
+#    define cudaHostRegisterDefault hipHostRegisterDefault
 // HIP has no __grid_constant__.
 #    define __grid_constant__
 #endif

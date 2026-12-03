@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .. import config
+from ..cuda_runtime import require_cuda_backend
 from ..distributed.rank_agreement import check_same_choice, run_on_every_rank
 
 logger = logging.getLogger(__name__)
@@ -380,6 +381,8 @@ def _gpu_leg_callbacks(
 
     cupy.get_default_memory_pool().free_all_blocks()
     managed_basis = bool(config.read("FQ_PRIMME_MANAGED_BASIS"))
+    if managed_basis:
+        require_cuda_backend("FQ_PRIMME_MANAGED_BASIS")
     if options.ncv:
         _check_gpu_basis_fits(n_local, int(options.ncv), managed_basis)
     callbacks = SolverCallbacks(None, None)
