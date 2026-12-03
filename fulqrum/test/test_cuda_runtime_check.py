@@ -133,3 +133,55 @@ def test_build_check_stops_on_mismatch(build, monkeypatch):
 def test_build_check_skips_without_cupy(build, monkeypatch):
     monkeypatch.setitem(sys.modules, "cupy", None)
     build._check_build_cupy("12.8")
+
+
+@pytest.mark.parametrize(
+    "built, is_hip, expected",
+    [
+        ("cuda", False, None),
+        ("hip", True, None),
+        ("hip", False, "built for ROCm but CuPy is a CUDA build"),
+        ("cuda", True, "built for CUDA but CuPy is a ROCm build"),
+    ],
+)
+def test_backend_mismatch_is_reported(built, is_hip, expected):
+    error = cuda_runtime.backend_mismatch_error(built, is_hip)
+    if expected is None:
+        assert error is None
+    else:
+        assert expected in error
+
+
+def test_check_rejects_a_cuda_cupy_under_a_hip_build(runtime):
+    record, state = runtime
+    record.write_text(json.dumps({"backend": "hip"}))
+    with pytest.raises(RuntimeError, match="built for ROCm"):
+        cuda_runtime.check_cuda_runtime()
+
+
+def test_check_accepts_a_hip_cupy_under_a_hip_build(runtime, monkeypatch):
+    record, state = runtime
+    record.write_text(json.dumps({"backend": "hip"}))
+    monkeypatch.setattr(sys.modules["cupy"].cuda.runtime, "is_hip", True, raising=False)
+    cuda_runtime.check_cuda_runtime()
+    assert cuda_runtime._checked
+
+
+@pytest.mark.parametrize("backend, expected", [("hip", 160 << 10), ("cuda", 227 << 10)])
+def test_shared_memory_limit_comes_from_the_device(
+    runtime, monkeypatch, backend, expected
+):
+    record, _ = runtime
+    record.write_text(json.dumps({"backend": backend}))
+    cupy = sys.modules["cupy"]
+    device = types.SimpleNamespace(
+        id=0, attributes={"MaxSharedMemoryPerBlockOptin": 227 << 10}
+    )
+    monkeypatch.setattr(cupy.cuda, "Device", lambda: device, raising=False)
+    monkeypatch.setattr(
+        cupy.cuda.runtime,
+        "getDeviceProperties",
+        lambda _id: {"sharedMemPerBlock": 160 << 10},
+        raising=False,
+    )
+    assert cuda_runtime.shared_per_block_limit() == expected

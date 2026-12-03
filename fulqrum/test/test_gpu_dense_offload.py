@@ -66,7 +66,10 @@ def test_a_failed_dense_update_reports_the_call_and_frees_its_workspace():
         + (None, 0, 0) * 2
         + (rows,)
     )
-    assert library.fq_primme_dense_update_f64(*arguments) == -1
+    status = library.fq_primme_dense_update_f64(*arguments)
+    if status == 1:
+        pytest.skip("the dense offload declined: no pageable host memory access")
+    assert status == -1
     cupy.cuda.Device().synchronize()
     free_before = cupy.cuda.runtime.memGetInfo()[0]
     library.fq_primme_gpu_last_error_clear()

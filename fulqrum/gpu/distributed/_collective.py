@@ -294,6 +294,17 @@ def _resolve_backend_name(comm, requested=None) -> str:
     return name
 
 
+def device_identity() -> str:
+    """Identify the current GPU: its uuid on CUDA, its PCI bus id on HIP (no uuid property)."""
+    import cupy  # noqa: PLC0415
+
+    device = cupy.cuda.runtime.getDevice()
+    properties = cupy.cuda.runtime.getDeviceProperties(device)
+    if "uuid" in properties:
+        return bytes(properties["uuid"]).hex()
+    return str(cupy.cuda.runtime.deviceGetPCIBusId(device))
+
+
 def _auto_backend_facts():
 
     import socket  # noqa: PLC0415
@@ -303,8 +314,7 @@ def _auto_backend_facts():
         import cupy  # noqa: PLC0415
         import cupy.cuda.nccl  # noqa: PLC0415,F401
 
-        device = cupy.cuda.runtime.getDevice()
-        uuid = bytes(cupy.cuda.runtime.getDeviceProperties(device)["uuid"]).hex()
+        uuid = device_identity()
     except Exception as error:  # noqa: BLE001
         logger.debug("NCCL is unavailable on this rank: %s", error)
         return False, host, ""

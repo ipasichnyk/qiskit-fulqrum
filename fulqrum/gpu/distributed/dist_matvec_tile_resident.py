@@ -38,7 +38,11 @@ from ..common.wide import (
     with_words,
 )
 from ..config import GpuConfig, warn_unknown_names
-from ..cuda_runtime import block_size_multiple, check_cuda_runtime
+from ..cuda_runtime import (
+    block_size_multiple,
+    check_cuda_runtime,
+    shared_per_block_limit,
+)
 from ..logging import format_memory
 from . import _collective
 from .exchange import ExchangeExecutor
@@ -70,9 +74,9 @@ from .exchange_plan import (
 from .aabb_direct import full_source_plan, sorted_beta_graph
 from .aabb_parents import (
     CLIQUE_MAX_ORBITALS,
-    CLIQUE_MAX_SHARED_BYTES,
     alpha_task_words,
     clique_edge_group_plan,
+    clique_shared_limit,
     clique_size_buckets,
     clique_tile_options,
     degree_sorted_sell,
@@ -2326,10 +2330,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
             return {}
         import cupy  # noqa: PLC0415
 
-        self._clique_shared_bytes = min(
-            int(cupy.cuda.Device().attributes["MaxSharedMemoryPerBlockOptin"]),
-            CLIQUE_MAX_SHARED_BYTES,
-        )
+        self._clique_shared_bytes = clique_shared_limit(shared_per_block_limit())
         parent = self._aabb_parent_plan
         plans = {}
         for src_rank in set(self._sources_2d) | {self._rank}:
