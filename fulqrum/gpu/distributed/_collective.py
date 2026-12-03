@@ -136,9 +136,11 @@ class _Backend:
 
     def comm_split_type_node(self, comm):
 
-        from mpi4py import MPI  # noqa: PLC0415
+        from .local_comm import mpi_namespace  # noqa: PLC0415
 
-        return comm.Split_type(MPI.COMM_TYPE_SHARED, key=comm.Get_rank())
+        return comm.Split_type(
+            mpi_namespace(comm).COMM_TYPE_SHARED, key=comm.Get_rank()
+        )
 
 
 def _overlap_disabled() -> bool:
@@ -281,6 +283,14 @@ def _resolve_backend_name(comm, requested=None) -> str:
     if env not in _VALID_ENV_VALUES:
         raise ValueError(f"FQ_DIST_BACKEND={env!r} is not one of {_VALID_ENV_VALUES}")
     _backend_reason = f"FQ_DIST_BACKEND={env}"
+    if getattr(comm, "is_rccl", False):
+        if env not in ("auto", *CCL_BACKENDS):
+            raise RuntimeError(
+                f"FQ_DIST_BACKEND={env} needs MPI; an RcclComm only supports "
+                f"{ccl_backend_name()}"
+            )
+        _backend_reason = f"FQ_DIST_BACKEND={env} with an RcclComm"
+        env = ccl_backend_name()
     if env in CCL_BACKENDS:
         wanted = ccl_backend_name()
         if env != wanted:

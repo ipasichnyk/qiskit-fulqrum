@@ -363,9 +363,11 @@ class TileGPUResidentHamiltonian(LinearOperator):
             most 64 orbitals, shape ``(N, 2)`` ``uint64`` (lowest orbitals in
             column 0) for wider sectors.
         gpu_ids: Exactly one CUDA device ID for this rank, as a one-element
-            sequence. Defaults to ``(0,)``; choose each rank's device explicitly.
-        comm: MPI communicator; defaults to ``MPI.COMM_WORLD``. ``LocalComm``
-            supports in-process workers, as used by ``GPUHamiltonian``.
+            sequence. Defaults to the device an ``RcclComm`` bound to this rank,
+            otherwise ``(0,)``; with MPI choose each rank's device explicitly.
+        comm: MPI communicator or ``RcclComm``; defaults to ``world_comm()``
+            (see ``FQ_COMM``). ``LocalComm`` supports in-process workers, as
+            used by ``GPUHamiltonian``.
         process_grid: ``(p_alpha, p_beta)``, with product equal to communicator
             size (num ranks). ``None`` chooses a grid automatically.
         threads_per_block: CUDA threads per kernel block; defaults to 256.
@@ -387,8 +389,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
             are requested.
         ValueError: Device selection, process grid, layout, electron counts,
             operator groups or shared settings are invalid.
-        ImportError: The default MPI communicator cannot be obtained because
-            mpi4py is unavailable.
+        ImportError: ``FQ_COMM=mpi`` and mpi4py is unavailable.
         RuntimeError: Collective construction or device-memory checks fail.
     """
 
@@ -403,7 +404,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         alpha_strs,
         beta_strs,
         *,
-        gpu_ids: tuple[int, ...] = (0,),
+        gpu_ids: Optional[tuple[int, ...]] = None,
         comm=None,
         process_grid: Optional[tuple[int, int]] = None,
         threads_per_block: int = 256,
@@ -480,13 +481,9 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
 
         if comm is None:
-            try:
-                from mpi4py import MPI  # noqa: PLC0415
-            except ImportError as exc:
-                raise ImportError(
-                    "TileGPUResidentHamiltonian needs mpi4py, or an in-process LocalComm."
-                ) from exc
-            comm = MPI.COMM_WORLD
+            from .rccl_comm import world_comm  # noqa: PLC0415
+
+            comm = world_comm()
 
         spmv = hsub.spmv
         sector_words = (1, 1)
@@ -515,6 +512,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
             sector_words = tuple(max(words, forced) for words in sector_words)
 
+        if gpu_ids is None:
+            gpu_ids = (getattr(comm, "device_id", 0),)
         gpu_ids = tuple(int(gid) for gid in gpu_ids)
         if len(gpu_ids) > 1:
             raise NotImplementedError(

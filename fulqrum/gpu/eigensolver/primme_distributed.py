@@ -495,6 +495,8 @@ def _host_overlap_mode(H):
 
     if isinstance(comm, LocalComm):
         return False, "in-process ranks"
+    if getattr(comm, "is_rccl", False):
+        return False, "an RcclComm has one communicator for the solver and the matvec"
     from mpi4py import MPI  # noqa: PLC0415
 
     backend = getattr(H, "_backend_name", "")

@@ -296,8 +296,8 @@ cdef class _Context:
 
         self.H = H
         self.comm = H._comm
-        from mpi4py import MPI
-        self.MPI = MPI
+        from fulqrum.gpu.distributed.local_comm import mpi_namespace
+        self.MPI = mpi_namespace(self.comm)
         self.precond_diag = precond_diag
         self.overlap = None
         self.exc = None

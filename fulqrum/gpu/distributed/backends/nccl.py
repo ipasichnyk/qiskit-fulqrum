@@ -39,6 +39,7 @@ class _NcclBackend(_Backend):
         self._world_nccl = None
         self._device_id = None
         self._sub_cache = {}
+        self._borrowed = False
         self._bootstrap_seconds = None
         self._exchange_sync = False
 
@@ -73,13 +74,16 @@ class _NcclBackend(_Backend):
 
         _t_start = _time.perf_counter()
 
-        if rank == 0:
-            unique_id = nccl.get_unique_id()
+        if getattr(comm, "is_rccl", False):
+            self._world_nccl = comm.rccl_communicator
+            self._borrowed = True
         else:
-            unique_id = tuple([0] * 128)
-        unique_id = comm.bcast(unique_id, root=0)
-
-        self._world_nccl = nccl.NcclCommunicator(world_size, unique_id, rank)
+            if rank == 0:
+                unique_id = nccl.get_unique_id()
+            else:
+                unique_id = tuple([0] * 128)
+            unique_id = comm.bcast(unique_id, root=0)
+            self._world_nccl = nccl.NcclCommunicator(world_size, unique_id, rank)
         self._world_comm = comm
         self._bootstrap_seconds = _time.perf_counter() - _t_start
 
@@ -117,7 +121,7 @@ class _NcclBackend(_Backend):
             except Exception as error:  # noqa: BLE001
                 logger.debug("destroying an NCCL sub-communicator failed: %s", error)
         self._sub_cache.clear()
-        if self._world_nccl is not None:
+        if self._world_nccl is not None and not self._borrowed:
             try:
                 self._world_nccl.destroy()
             except Exception as error:  # noqa: BLE001
@@ -159,6 +163,9 @@ class _NcclBackend(_Backend):
             and comm.Get_rank() == self._world_comm.Get_rank()
         ):
             pass
+
+        if getattr(comm, "is_rccl", False):
+            return comm.rccl_communicator
 
         key = id(comm)
         cached = self._sub_cache.get(key)
@@ -253,8 +260,9 @@ class _NcclBackend(_Backend):
 
     def allreduce_device(self, buf_dev, op, comm) -> None:
 
-        from mpi4py import MPI  # noqa: PLC0415
+        from ..local_comm import mpi_namespace  # noqa: PLC0415
 
+        MPI = mpi_namespace(comm)
         nccl = self._import_nccl()
         sub_nccl = self._get_nccl_for(comm)
 

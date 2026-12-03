@@ -60,8 +60,9 @@ class LocalCommAborted(RuntimeError):
 
 def mpi_namespace(comm):
 
-    if isinstance(comm, LocalComm):
-        return LOCAL_MPI
+    constants = getattr(comm, "mpi_constants", None)
+    if constants is not None:
+        return constants
     from mpi4py import MPI  # noqa: PLC0415
 
     return MPI
