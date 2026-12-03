@@ -12,8 +12,7 @@
  * that they have been altered from the originals.
  */
 
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
+#include "gpu_blas.hpp"
 
 #include <climits>
 #include <cstdint>

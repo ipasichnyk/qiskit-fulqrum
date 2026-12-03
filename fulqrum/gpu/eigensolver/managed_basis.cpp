@@ -13,12 +13,24 @@
  * Modified: opt-in native memory reports and readable CUDA warnings.
  */
 
-#include <cuda_runtime.h>
+#include "gpu_runtime.hpp"
 
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(FQ_GPU_HIP)
+
+// ROCm has no CUDA-style managed-memory migration; the hooks decline and PRIMME allocates normally.
+extern "C" int fq_primme_gpu_basis_malloc(void**, size_t, long long, int)
+{
+    return 1;
+}
+
+extern "C" void fq_primme_gpu_basis_free(void*) {}
+
+#else
 
 namespace
 {
@@ -280,3 +292,5 @@ extern "C" void fq_primme_gpu_basis_free(void* x)
         }
     }
 }
+
+#endif // FQ_GPU_HIP

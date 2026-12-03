@@ -61,6 +61,12 @@ def block_size_multiple(record=None):
     return 64 if built_backend(record) == "hip" else 32
 
 
+def require_cuda_backend(feature, record=None):
+    """Raise if the module was built for HIP, where `feature` is not supported."""
+    if built_backend(record) == "hip":
+        raise RuntimeError(f"{feature} is not supported on the HIP/ROCm build")
+
+
 def runtime_version():
 
     import cupy
