@@ -11,8 +11,7 @@ Both files are examples: adapt them to your problem and your cluster.
 - Fulqrum built with the GPU module (see [`GPU_INSTALL.md`](../../GPU_INSTALL.md)).
 - One GPU per rank.
 - On NVIDIA GPUs: `mpi4py`, built against the MPI library that `srun` uses.
-- On AMD GPUs: no MPI library is needed; the ranks use RCCL and rendezvous
-  through a shared-filesystem directory. See the ROCm section below.
+- On AMD GPUs: no MPI library is needed; the ranks use RCCL and rendezvous through a shared-filesystem directory. See the ROCm section below.
 
 ## Inputs
 
