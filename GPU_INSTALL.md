@@ -8,7 +8,8 @@ PRIMME's BLAS integer width and symbol convention are fixed by the build:
 
 ## Requirements
 
-- Linux on a 64-bit system, Python 3.10 or newer, and NVIDIA GPUs.
+- Linux on a 64-bit system, Python 3.10 or newer, and NVIDIA GPUs. AMD GPUs
+  are also supported through ROCm; see the ROCm section below.
 - An NVIDIA driver compatible with the selected CUDA toolkit.
 - The CUDA toolkit, including `nvcc`, headers, cuBLAS, cuSPARSE, and cudart.
   A driver or CuPy wheel alone does not provide the complete build toolkit.
@@ -180,6 +181,46 @@ For multi-node NCCL, install the site's NCCL/network support and validate it on
 compute nodes. A basic host MPI installation does not guarantee optimal GPU
 communication performance.
 
+## AMD GPUs (ROCm and RCCL)
+
+Fulqrum also builds for AMD GPUs. The same kernels and distributed PRIMME
+interface compile with HIP instead of CUDA, hipBLAS replaces cuBLAS, and RCCL
+replaces NCCL. Distributed runs use RCCL only and need no MPI library or
+launcher. The FP64 matrix-core kernel paths are disabled on AMD; the standard
+kernels are used.
+
+Requirements specific to a ROCm build:
+
+- A ROCm installation with the HIP compiler (`hipcc` on `PATH`, or `ROCM_PATH`
+  set), AMD GPUs, and a matching driver.
+- A build of CuPy for ROCm. Install it before Fulqrum, and do not install the
+  `gpu` extra (it pulls in a CUDA CuPy that would collide).
+- OpenBLAS ILP64 with LAPACK and the `_64_` symbol convention, as for CUDA.
+
+Select the HIP backend and the target GPU architecture at build time:
+
+```bash
+FQ_BUILD_GPU=1 FQ_GPU_BACKEND=hip FQ_HIP_ARCH=gfx950 \
+  python -m pip install .
+```
+
+Use the architecture of your GPUs for `FQ_HIP_ARCH` (for example `gfx950` for
+MI355X). Do not add the `gpu` extra. Set `FQ_BLAS_LIB` to the ILP64 OpenBLAS
+library on your system, as in the CUDA instructions above.
+
+If CuPy loads ROCm libraries from an unintended path (for example a different
+ROCm under `/opt/rocm` taking precedence over your environment), clear the
+hard-coded search path from its extension modules with
+`patchelf --remove-rpath` so the intended ROCm is used.
+
+Run distributed jobs with the `rccl` backend and plain `srun`, one rank per
+GPU; see [`examples/gpu`](examples/gpu) for a ready example script. Fulqrum
+binds each rank to its own GPU by the rank's local index, so keep every GPU on
+the node visible to all ranks: leave `ROCR_VISIBLE_DEVICES` unset, or set it to
+the full device list (for example `0,1,2,3,4,5,6,7`). Do not mask each rank to a
+single GPU; RCCL then cannot build the intra-node topology and aborts (see
+Troubleshooting).
+
 ## Verification
 
 Run these checks on a GPU compute node after installation:
@@ -237,7 +278,9 @@ FQ_BUILD_GPU=1 FQ_BUILD_GPU_TESTS=1 python -m pip install ".[gpu]"
 | --- | --- | --- |
 | `FQ_BUILD_GPU` | `0` | `=1` enables the complete GPU stack; CPU modules are always built. |
 | `FQ_BUILD_PARALLEL` | `1` | `>1` parallelizes the build process (faster). |
+| `FQ_GPU_BACKEND` | `cuda` | GPU backend: `cuda` (NVIDIA) or `hip` (AMD/ROCm). |
 | `FQ_CUDA_ARCH` | Detected, otherwise supported fallback targets | Target compute nodes, for example `sm_90`, when building without a GPU. |
+| `FQ_HIP_ARCH` | required for `hip` | Target AMD GPU architecture, for example `gfx950`. |
 
 Advanced overrides are available for unusual installations: `FQ_BLAS_LIB`,
 `CUDA_HOME` (also legacy `CUDADIR`/`CUDA_PATH`), standard `CC`/`CXX`,
@@ -301,6 +344,13 @@ Tests that import `primme` are not collected until it is installed.
   the same Open MPI installation as your `mpirun` launcher. Follow the
   existing-Open-MPI instructions above to rebuild mpi4py if needed, then run
   the MPI verification command.
+- **RCCL aborts at startup with `NCCL_ERROR_INTERNAL_ERROR` or
+  `TopoPreset ... not found in intra-node graph` (AMD/ROCm):** a rank was masked
+  to a single GPU. RCCL needs every GPU on the node visible to all ranks to build
+  the intra-node topology. Leave `ROCR_VISIBLE_DEVICES` unset, or set it to the
+  full device list such as `0,1,2,3,4,5,6,7`; do not mask it to one device per
+  rank. Fulqrum binds each rank to the GPU of its local index itself. Rerun with
+  `NCCL_DEBUG=INFO` to confirm the topology warning is gone.
 - **Importing Fulqrum reports a missing shared library:** Fulqrum's compiled
   modules load MPI, CUDA, and OpenBLAS libraries from your system or environment.
   Python can raise `ImportError` with a message such as

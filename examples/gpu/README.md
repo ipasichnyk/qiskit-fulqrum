@@ -9,8 +9,10 @@ Both files are examples: adapt them to your problem and your cluster.
 ## Requirements
 
 - Fulqrum built with the GPU module (see [`GPU_INSTALL.md`](../../GPU_INSTALL.md)).
-- `mpi4py`, built against the MPI library that `srun` uses.
-- One GPU per MPI rank.
+- One GPU per rank.
+- On NVIDIA GPUs: `mpi4py`, built against the MPI library that `srun` uses.
+- On AMD GPUs: no MPI library is needed; the ranks use RCCL and rendezvous
+  through a shared-filesystem directory. See the ROCm section below.
 
 ## Inputs
 
@@ -62,3 +64,18 @@ On other systems start with only `FQ_DIST_BACKEND` and `CUDA_VISIBLE_DEVICES`,
 and add network settings that suit your fabric. If host-side MPI over
 InfiniBand does not work on your system, use `UCX_TLS=tcp` with
 `UCX_NET_DEVICES=eth0`.
+
+## AMD GPUs (ROCm and RCCL)
+
+On AMD GPUs the same example runs with the `rccl` backend and no MPI library.
+Build Fulqrum for ROCm as described in [`GPU_INSTALL.md`](../../GPU_INSTALL.md), then launch with plain `srun`:
+
+```bash
+export FQ_DIST_BACKEND=rccl FQ_COMM=rccl
+srun -n 8 python3 run_fulqrum_gpu_diagonalization.py \
+    --fcidump molecule.fcidump --alpha-dets alpha_dets.txt -r 1e-5
+```
+
+`FQ_COMM=rccl` makes the ranks use the RCCL-only communicator even when
+`mpi4py` is present. Fulqrum binds each rank to its own GPU by the rank's local index, so **keep all GPUs on the node visible to every rank**; do not restrict a rank to a single GPU. Leaving `ROCR_VISIBLE_DEVICES` unset is enough when the launcher does not bind one GPU per task; otherwise set it to the full list, for example `ROCR_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` for 8 GPUs. Masking each rank to a single GPU makes RCCL fail during topology detection
+(`TopoPreset ... not found in intra-node graph`) and must be avoided.
