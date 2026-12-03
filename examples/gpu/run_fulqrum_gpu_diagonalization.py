@@ -11,7 +11,7 @@
 # that they have been altered from the originals.
 """Ground-state energy of a molecule in a tensor-product subspace on many GPUs.
 
-Run one MPI rank per GPU.
+Run one rank per GPU, with `srun` (no MPI library needed on ROCm) or `mpirun`.
 
 Determinant files hold one bitstring per line, with orbital 0 the
 rightmost character. All strings in a file must have the same length (the
@@ -25,11 +25,12 @@ import argparse
 import time
 
 import numpy as np
-from mpi4py import MPI
 
 import fulqrum as fq
 from fulqrum.convert import fcidump_to_fq_fermionic_op
 from fulqrum.gpu import DistributedMPIGPUHamiltonian, distributed_primme_eigsh
+from fulqrum.gpu.distributed.local_comm import mpi_namespace
+from fulqrum.gpu.distributed.rccl_comm import world_comm
 
 
 def read_strings(path):
@@ -89,7 +90,7 @@ def main():
     parser.add_argument("--out", help="save energies (and RDMs) to this .npz file")
     args = parser.parse_args()
 
-    comm = MPI.COMM_WORLD
+    comm = world_comm()
     rank = comm.Get_rank()
 
     def report(text):
@@ -119,7 +120,7 @@ def main():
 
     # Start from the lowest diagonal element and precondition with the diagonal.
     diagonal = np.asarray(hamiltonian.diag_local)
-    lowest = comm.allreduce(float(diagonal.min()), op=MPI.MIN)
+    lowest = comm.allreduce(float(diagonal.min()), op=mpi_namespace(comm).MIN)
     start_vector = np.zeros(diagonal.size)
     if diagonal.size and diagonal.min() == lowest:
         start_vector[int(diagonal.argmin())] = 1.0
