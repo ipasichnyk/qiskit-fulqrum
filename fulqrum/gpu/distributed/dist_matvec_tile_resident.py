@@ -369,7 +369,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         process_grid: ``(p_alpha, p_beta)``, with product equal to communicator
             size (num ranks). ``None`` chooses a grid automatically.
         threads_per_block: CUDA threads per kernel block; defaults to 256.
-        comm_backend: ``"auto"``, ``"nccl"``, ``"host_mpi"``, ``"cuda_mpi"`` or
+        comm_backend: ``"auto"``, ``"nccl"`` (``"rccl"`` on ROCm), ``"host_mpi"``, ``"cuda_mpi"`` or
             ``"inproc"``. Automatic selection respects GPU configuration;
             it tries ``nccl`` first and falls back to ``host_mpi`` when conditions
             are not met. Prefer ``nccl`` when available or ``host_mpi`` otherwise.
@@ -392,7 +392,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         RuntimeError: Collective construction or device-memory checks fail.
     """
 
-    _VALID_BACKENDS = ("nccl", "cuda_mpi", "host_mpi", "inproc", "auto")
+    _VALID_BACKENDS = ("nccl", "rccl", "cuda_mpi", "host_mpi", "inproc", "auto")
     _LEGACY_DISCOVERY_MAX_P = 256
     _SCRATCH_BYTES = 1 << 30
     _HBM_FREE_FRACTION = 0.85
@@ -1555,7 +1555,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
             if len(set(modes)) == 1
             else f"FQ_EXCHANGE differs across ranks: {modes}",
         )
-        two_level_backend = self._backend_name == "nccl" or bool(
+        two_level_backend = self._backend_name in _collective.CCL_BACKENDS or bool(
             self._config.value("_FULQRUM_TWO_LEVEL_ANY_BACKEND")
         )
         nccl_on_every_rank = all(

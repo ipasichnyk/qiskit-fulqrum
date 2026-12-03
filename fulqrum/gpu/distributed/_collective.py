@@ -23,9 +23,25 @@ logger = logging.getLogger(__name__)
 BACKEND_HOST_MPI = "host_mpi"
 BACKEND_CUDA_MPI = "cuda_mpi"
 BACKEND_NCCL = "nccl"
+BACKEND_RCCL = "rccl"
 BACKEND_INPROC = "inproc"
 
-_VALID_ENV_VALUES = (BACKEND_HOST_MPI, BACKEND_CUDA_MPI, BACKEND_NCCL, "auto")
+# NCCL on CUDA builds, RCCL on HIP builds: one backend class, two names.
+CCL_BACKENDS = (BACKEND_NCCL, BACKEND_RCCL)
+_VALID_ENV_VALUES = (
+    BACKEND_HOST_MPI,
+    BACKEND_CUDA_MPI,
+    BACKEND_NCCL,
+    BACKEND_RCCL,
+    "auto",
+)
+
+
+def ccl_backend_name() -> str:
+    """Name of the collective-library backend of this build."""
+    from ..cuda_runtime import built_backend  # noqa: PLC0415
+
+    return BACKEND_RCCL if built_backend() == "hip" else BACKEND_NCCL
 
 _active: Optional["_Backend"] = None
 _init_logged: bool = False
@@ -265,17 +281,22 @@ def _resolve_backend_name(comm, requested=None) -> str:
     if env not in _VALID_ENV_VALUES:
         raise ValueError(f"FQ_DIST_BACKEND={env!r} is not one of {_VALID_ENV_VALUES}")
     _backend_reason = f"FQ_DIST_BACKEND={env}"
-    if env == BACKEND_NCCL:
+    if env in CCL_BACKENDS:
+        wanted = ccl_backend_name()
+        if env != wanted:
+            raise RuntimeError(
+                f"FQ_DIST_BACKEND={env} is not available on this build; use {wanted}"
+            )
         try:
             import cupy.cuda.nccl as _nccl_probe  # noqa: PLC0415,F401
         except ImportError as e:  # noqa: F841
             raise RuntimeError(
-                "FQ_DIST_BACKEND=nccl requested but cupy.cuda.nccl "
-                "is not importable. Reinstall cupy with NCCL support "
-                "(the default cupy build bundles NCCL -- this is the "
-                "rare hand-built-without-NCCL case)."
+                f"FQ_DIST_BACKEND={env} requested but cupy.cuda.nccl "
+                "is not importable. Reinstall cupy with NCCL/RCCL support "
+                "(the default cupy build bundles it -- this is the "
+                "rare hand-built-without-it case)."
             ) from e
-        return BACKEND_NCCL
+        return wanted
     if env == BACKEND_HOST_MPI:
         return BACKEND_HOST_MPI
     if env == BACKEND_CUDA_MPI:
@@ -326,14 +347,15 @@ def choose_auto_backend(facts):
     if len(facts) == 1:
         return BACKEND_HOST_MPI, "one rank: no tile exchange"
     if not all(importable and uuid for importable, _host, uuid in facts):
-        return BACKEND_HOST_MPI, "NCCL or a CUDA device is not available on every rank"
+        return BACKEND_HOST_MPI, "NCCL/RCCL or a GPU is not available on every rank"
     devices = [(host, uuid) for _importable, host, uuid in facts]
     if len(set(devices)) != len(devices):
         return (
             BACKEND_HOST_MPI,
-            "two or more ranks share one GPU, which NCCL does not support",
+            "two or more ranks share one GPU, which NCCL/RCCL does not support",
         )
-    return BACKEND_NCCL, "NCCL is available and every rank has its own GPU"
+    name = ccl_backend_name()
+    return name, f"{name.upper()} is available and every rank has its own GPU"
 
 
 def _mpi_advertises_cuda() -> bool:
@@ -387,7 +409,7 @@ def _make_backend(name: str) -> _Backend:
         from .backends.cuda_mpi import _CudaMpiBackend  # noqa: PLC0415
 
         return _CudaMpiBackend()
-    if name == BACKEND_NCCL:
+    if name in CCL_BACKENDS:
         from .backends.nccl import _NcclBackend  # noqa: PLC0415
 
         return _NcclBackend()
