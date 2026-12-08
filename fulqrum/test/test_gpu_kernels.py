@@ -24,10 +24,9 @@ from fulqrum.gpu.distributed.aabb_parents import clique_shared_limit  # noqa: E4
 
 pytestmark = pytest.mark.gpu
 
-# These kernels use NVIDIA PTX `mma.sync`; the AMD MFMA port is Phase 6.
-needs_matrix_cores = pytest.mark.skipif(
-    built_backend() == "hip", reason="the PTX mma kernels have no MFMA port yet"
-)
+# Kernels that run only with the FP64 matrix multiply: NVIDIA mma.sync or AMD MFMA.
+needs_matrix_cores = pytest.mark.gpu
+needs_class_kernels = pytest.mark.gpu
 
 
 def address(array):
@@ -645,7 +644,7 @@ def run_double_class_case(case, min_size, a_range, beta_slot):
     return outs[0], outs[1], tables.stats
 
 
-@needs_matrix_cores
+@needs_class_kernels
 @pytest.mark.parametrize("min_size", [1, 6, 16])
 @pytest.mark.parametrize("a_range", [(0, 150), (7, 133)])
 def test_beta_doubles_class_kernel_matches_the_csr_kernel(min_size, a_range):
@@ -659,7 +658,7 @@ def test_beta_doubles_class_kernel_matches_the_csr_kernel(min_size, a_range):
     np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * np.abs(want).max())
 
 
-@needs_matrix_cores
+@needs_class_kernels
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_beta_doubles_class_kernel_keeps_a_hidden_nan_out_of_the_output(nan):
     case = double_class_case(np.random.default_rng(61), nan=nan)
@@ -673,7 +672,7 @@ def test_beta_doubles_class_kernel_keeps_a_hidden_nan_out_of_the_output(nan):
     )
 
 
-@needs_matrix_cores
+@needs_class_kernels
 def test_beta_doubles_class_kernel_ignores_a_nan_outside_the_output_alphas():
     case = double_class_case(np.random.default_rng(63))
     case["x"].reshape(case["n_src"], case["stride"])[:, 140] = np.nan
@@ -755,7 +754,7 @@ def test_double_class_tables_without_residual_edges_build_on_the_device():
     )
 
 
-@needs_matrix_cores
+@needs_class_kernels
 @pytest.mark.parametrize("slab", [64, 100, 512])
 @pytest.mark.parametrize("nan", [None, "hidden", "visible"])
 @pytest.mark.parametrize("leftover", ["sell", "xt"])
@@ -924,8 +923,7 @@ def test_alpha_doubles_class_launch_rejects_a_partial_output_range():
 
 def test_double_class_tables_keep_every_applied_edge_once():
     from fulqrum.gpu.distributed.doubles_classes import (
-        CHUNK,
-        CHUNK_DOUBLES,
+        class_block_pos,
         double_class_tables,
     )
 
@@ -954,14 +952,7 @@ def test_double_class_tables_keep_every_applied_edge_once():
         for tile, (r0, nr, c0, nc) in enumerate(t.tile_info):
             for r in range(nr):
                 for k in range(nc):
-                    pos = (
-                        t.block_offsets[tile]
-                        + (k // CHUNK) * CHUNK_DOUBLES
-                        + ((k % CHUNK) // 4) * 256
-                        + (r // 8) * 32
-                        + (r % 8) * 4
-                        + k % 4
-                    )
+                    pos = class_block_pos(t.block_offsets[tile], r, k)
                     if t.blocks[pos] != 0:
                         dense[
                             (int(t.row_members[r0 + r]), int(t.col_members[c0 + k]))

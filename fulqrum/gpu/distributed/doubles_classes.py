@@ -16,11 +16,30 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..common.wide import unique_w
+from ..cuda_runtime import built_backend
 
 ELEMENT_SCREEN = 1e-14
 TILE_ROWS = 64
 CHUNK = 16
 CHUNK_DOUBLES = CHUNK // 4 * 8 * 32
+
+# The A tiles are packed in the fragment order each backend's matrix engine reads
+# lane-contiguously: NVIDIA's m8n8k4 DMMA, or AMD's 16x16x4 MFMA. Resolved once from
+# the compiled backend (cuda_build.json), matching beta_doubles_class.cu.
+_HIP = built_backend() == "hip"
+
+
+def class_block_pos(tile_base, rr, k):
+    """Index of A[rr][k] within its tile, given the tile's base offset ``tile_base``.
+
+    Reuses ``CHUNK`` and ``CHUNK_DOUBLES`` to walk from the tile base to the 4-column
+    sub-chunk, then adds the matrix-engine fragment offset. Used by both the packing
+    (``double_class_tables``) and the test that reconstructs A.
+    """
+    block_base = tile_base + (k // CHUNK) * CHUNK_DOUBLES + ((k % CHUNK) // 4) * 256
+    if _HIP:
+        return block_base + (rr // 16) * 64 + (k % 4) * 16 + rr % 16
+    return block_base + (rr // 8) * 32 + (rr % 8) * 4 + k % 4
 
 
 @dataclass
@@ -128,14 +147,7 @@ def double_class_tables(
     k = c_local[keep_t]
     tile = first_tile[e_cls] + r // TILE_ROWS
     rr = r % TILE_ROWS
-    pos = (
-        block_offsets[tile]
-        + (k // CHUNK) * CHUNK_DOUBLES
-        + ((k % CHUNK) // 4) * 256
-        + (rr // 8) * 32
-        + (rr % 8) * 4
-        + k % 4
-    )
+    pos = class_block_pos(block_offsets[tile], rr, k)
     blocks = xp.zeros(max(total, 2), dtype=xp.float64)
 
     xp.add.at(blocks, pos, values[take_idx][keep_t])
