@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "device/mma.hpp"
 #include "device/platform.hpp"
 #include "device/ptx.cuh"
 #include "device/warp.cuh"
@@ -26,6 +27,13 @@ namespace
 {
 
 namespace clique = fq::clique_word;
+
+#if defined(FQ_HAS_PTX_MMA) || defined(FQ_PLATFORM_HIP)
+#    define FQ_CLIQUE_MMA 1
+#endif
+
+// Threads of a block of kWarpsPerBlock matrix-multiply jobs: one wave per job.
+constexpr int kMmaThreads = clique::kWarpsPerBlock * fq::device::mma::kLanes;
 
 struct CliqueLane
 {
@@ -491,6 +499,193 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
     }
 }
 
+#endif // FQ_HAS_PTX_MMA
+
+#if defined(FQ_PLATFORM_HIP)
+// One wave per job. Y[m][e] = sum_k A[m][k] B[k][e] for 16 members m and 16 edges e per step:
+// A holds the coefficients, B the gathered source values, and row_tile[row(e)][m] += Y.
+template <int NMAX, int EB, bool TRANSPOSED, bool DISTINCT_ROWS>
+__global__ void __launch_bounds__(kMmaThreads)
+    cross_clique_mma_kernel(const __grid_constant__ FqTileGeometry geometry,
+                            const __grid_constant__ FqVectors vectors,
+                            const __grid_constant__ FqCrossCliqueTables tables)
+{
+    namespace mma = fq::device::mma;
+    static_assert(NMAX % 4 == 0 && NMAX >= 4 && NMAX <= clique::kMaxMembers,
+                  "unsupported clique kernel instance");
+    constexpr int kMTiles = (NMAX + mma::kM - 1) / mma::kM;
+    constexpr int kKSteps = NMAX / mma::kK;
+    extern __shared__ double shared[];
+    const int warp = int(threadIdx.x / mma::kLanes);
+    const int lane = int(threadIdx.x % mma::kLanes);
+    const int col = mma::b_col(lane);
+    const int kq = mma::b_k(lane);
+    const long long job = (long long)blockIdx.x * clique::kWarpsPerBlock + warp;
+    if(job >= (long long)tables.num_parents * tables.num_tiles)
+    {
+        return;
+    }
+    if(tables.panel != nullptr && __ldg(tables.nonfinite) == 0)
+    {
+        return;
+    }
+    int tile, parent;
+    clique_job(tables, job, tile, parent);
+    double* row_tile = shared + (long long)warp * (tables.tile_rows * NMAX + NMAX * EB);
+    const int parent_id = __ldg(tables.parent_ids + parent);
+    const int first = __ldg(tables.parent_offsets + parent_id);
+    const int count = __ldg(tables.parent_offsets + parent_id + 1) - first;
+    const auto* members = reinterpret_cast<const unsigned long long*>(tables.members);
+
+    unsigned long long k_member[kKSteps];
+    int k_alpha[kKSteps];
+    int k_offset[kKSteps];
+#pragma unroll
+    for(int s = 0; s < kKSteps; ++s)
+    {
+        const int k = mma::kK * s + kq;
+        k_member[s] = k < count ? __ldg(members + first + k) : 0ull;
+        k_alpha[s] = clique::member_alpha(k_member[s]);
+        k_offset[s] = k < count ? clique::member_orbital(k_member[s]) * tables.orbitals : -1;
+    }
+    int m_orbital[kMTiles];
+#pragma unroll
+    for(int i = 0; i < kMTiles; ++i)
+    {
+        const int m = mma::kM * i + col;
+        m_orbital[i] = m < count ? clique::member_orbital(__ldg(members + first + m)) : -1;
+    }
+    for(int i = lane; i < tables.tile_rows * NMAX; i += mma::kLanes)
+    {
+        row_tile[i] = 0.0;
+    }
+    mma::wave_sync();
+    const auto* words = reinterpret_cast<const unsigned long long*>(tables.edge_words);
+    const int stride = geometry.n_alpha_src_compact;
+    const int first_group = __ldg(tables.tile_group_offsets + tile);
+    const int last_group = __ldg(tables.tile_group_offsets + tile + 1);
+    for(int group = first_group; group < last_group; ++group)
+    {
+        const double* block = tables.coefficients + (long long)__ldg(tables.group_pairs + group) *
+                                                        tables.orbitals * tables.orbitals;
+        double a[kMTiles][kKSteps];
+#pragma unroll
+        for(int i = 0; i < kMTiles; ++i)
+        {
+#pragma unroll
+            for(int s = 0; s < kKSteps; ++s)
+            {
+                a[i][s] = (m_orbital[i] >= 0 && k_offset[s] >= 0)
+                              ? __ldg(block + k_offset[s] + m_orbital[i])
+                              : 0.0;
+            }
+        }
+        const int group_end = __ldg(tables.group_offsets + group + 1);
+        for(int e0 = __ldg(tables.group_offsets + group); e0 < group_end; e0 += mma::kN)
+        {
+            const bool exists = e0 + col < group_end;
+            const unsigned long long word = exists ? __ldg(words + e0 + col) : 0ull;
+            const long long column = clique::tile_word_column(word);
+            const int row_e = exists ? clique::tile_word_row(word) : -1;
+            double b[kKSteps];
+            bool not_finite = false;
+#pragma unroll
+            for(int s = 0; s < kKSteps; ++s)
+            {
+                const long long index = TRANSPOSED ? (long long)k_alpha[s] * stride + column
+                                                   : column * stride + k_alpha[s];
+                const double x = exists && k_offset[s] >= 0 ? __ldg(vectors.src_in + index) : 0.0;
+                b[s] = __longlong_as_double(__double_as_longlong(x) ^
+                                            (long long)clique::gather_sign_bit(k_member[s], word));
+                not_finite |= !isfinite(b[s]);
+            }
+            double y[kMTiles][mma::kAcc];
+            if(!mma::wave_any(not_finite))
+            {
+#pragma unroll
+                for(int i = 0; i < kMTiles; ++i)
+                {
+#pragma unroll
+                    for(int r = 0; r < mma::kAcc; ++r)
+                    {
+                        y[i][r] = 0.0;
+                    }
+#pragma unroll
+                    for(int s = 0; s < kKSteps; ++s)
+                    {
+                        mma::step(y[i], a[i][s], b[s]);
+                    }
+                }
+            }
+            else
+            {
+                // A non-finite source value: skip zero coefficients so they cannot turn it into NaN.
+#pragma unroll
+                for(int i = 0; i < kMTiles; ++i)
+                {
+#pragma unroll
+                    for(int r = 0; r < mma::kAcc; ++r)
+                    {
+                        const int m_local = mma::c_row(lane, r);
+                        double sum = 0.0;
+#pragma unroll
+                        for(int s = 0; s < kKSteps; ++s)
+                        {
+#pragma unroll
+                            for(int q = 0; q < mma::kK; ++q)
+                            {
+                                const double c = mma::wave_shfl(a[i][s], m_local + mma::kM * q);
+                                const double x = mma::wave_shfl(b[s], col + mma::kN * q);
+                                if(c != 0.0)
+                                {
+                                    sum = fma(c, x, sum);
+                                }
+                            }
+                        }
+                        y[i][r] = sum;
+                    }
+                }
+            }
+#pragma unroll
+            for(int i = 0; i < kMTiles; ++i)
+            {
+#pragma unroll
+                for(int r = 0; r < mma::kAcc; ++r)
+                {
+                    const int m = mma::kM * i + mma::c_row(lane, r);
+                    if(row_e >= 0 && m < NMAX)
+                    {
+                        if(DISTINCT_ROWS)
+                        {
+                            row_tile[row_e * NMAX + m] += y[i][r];
+                        }
+                        else
+                        {
+                            atomicAdd(row_tile + row_e * NMAX + m, y[i][r]);
+                        }
+                    }
+                }
+            }
+            mma::wave_sync();
+        }
+    }
+    mma::wave_sync();
+    const CliqueLane me = lane_member(tables, parent_id, lane);
+    if(me.active)
+    {
+        flush_tile<NMAX, TRANSPOSED>(row_tile,
+                                     tile,
+                                     tables.tile_rows,
+                                     TRANSPOSED ? geometry.n_a_bra : geometry.n_b_bra,
+                                     geometry.n_a_bra,
+                                     vectors.out_local,
+                                     me,
+                                     lane);
+    }
+}
+#endif // FQ_PLATFORM_HIP
+
+#if defined(FQ_CLIQUE_MMA)
 template <int NMAX>
 struct CliquePanel
 {
@@ -563,6 +758,7 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+#if defined(FQ_HAS_PTX_MMA)
 template <int NMAX, bool SPLIT>
 __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
     cross_clique_panel_kernel(const __grid_constant__ FqTileGeometry geometry,
@@ -725,6 +921,130 @@ __global__ void __launch_bounds__(fq::launch::kCliqueThreads)
     }
 }
 
+#else
+// One wave per job; B is the packed panel, and the output sign is applied per edge.
+template <int NMAX, bool SPLIT>
+__global__ void __launch_bounds__(kMmaThreads)
+    cross_clique_panel_kernel(const __grid_constant__ FqTileGeometry geometry,
+                              const __grid_constant__ FqVectors vectors,
+                              const __grid_constant__ FqCrossCliqueTables tables)
+{
+    namespace mma = fq::device::mma;
+    using P = CliquePanel<NMAX>;
+    constexpr int MT = (NMAX + mma::kM - 1) / mma::kM;
+    constexpr int KS = NMAX / mma::kK;
+    extern __shared__ double shared[];
+    const int warp = int(threadIdx.x / mma::kLanes);
+    const int lane = int(threadIdx.x % mma::kLanes);
+    const int col = mma::b_col(lane);
+    const int kq = mma::b_k(lane);
+    const long long job = (long long)blockIdx.x * clique::kWarpsPerBlock + warp;
+    if(job >= (long long)tables.num_parents * tables.num_tiles || __ldg(tables.nonfinite) != 0)
+    {
+        return;
+    }
+    int tile, parent;
+    clique_job(tables, job, tile, parent);
+    double* row_tile = shared + (long long)warp * tables.tile_rows * NMAX;
+    for(int i = lane; i < tables.tile_rows * NMAX; i += mma::kLanes)
+    {
+        row_tile[i] = 0.0;
+    }
+    mma::wave_sync();
+    const int parent_id = __ldg(tables.parent_ids + parent);
+    const int first = __ldg(tables.parent_offsets + parent_id);
+    const int count = __ldg(tables.parent_offsets + parent_id + 1) - first;
+    const auto* members = reinterpret_cast<const unsigned long long*>(tables.members);
+    int k_offset[KS];
+#pragma unroll
+    for(int s = 0; s < KS; ++s)
+    {
+        const int k = mma::kK * s + kq;
+        k_offset[s] =
+            k < count ? clique::member_orbital(__ldg(members + first + k)) * tables.orbitals : -1;
+    }
+    int m_orbital[MT];
+#pragma unroll
+    for(int i = 0; i < MT; ++i)
+    {
+        const int m = mma::kM * i + col;
+        m_orbital[i] = m < count ? clique::member_orbital(__ldg(members + first + m)) : -1;
+    }
+    const auto* words = reinterpret_cast<const unsigned long long*>(tables.edge_words);
+    const double* panel = tables.panel + (long long)parent * tables.panel_columns * P::kRow;
+    const long long block_size = (long long)tables.orbitals * tables.orbitals;
+    const int first_group = __ldg(tables.tile_group_offsets + tile);
+    const int last_group = __ldg(tables.tile_group_offsets + tile + 1);
+    for(int group = first_group; group < last_group; ++group)
+    {
+        const double* block =
+            tables.coefficients + (long long)__ldg(tables.group_pairs + group) * block_size;
+        double a[MT][KS];
+#pragma unroll
+        for(int i = 0; i < MT; ++i)
+        {
+#pragma unroll
+            for(int s = 0; s < KS; ++s)
+            {
+                a[i][s] = (m_orbital[i] >= 0 && k_offset[s] >= 0)
+                              ? __ldg(block + k_offset[s] + m_orbital[i])
+                              : 0.0;
+            }
+        }
+        const int end = __ldg(tables.group_offsets + group + 1);
+        for(int e0 = __ldg(tables.group_offsets + group); e0 < end; e0 += mma::kN)
+        {
+            const bool exists = e0 + col < end;
+            const unsigned long long word = exists ? __ldg(words + e0 + col) : 0ull;
+            const double* row = panel + (long long)clique::tile_word_column(word) * P::kRow;
+            const int row_e = exists ? clique::tile_word_row(word) : -1;
+            const long long sign = (long long)(word & clique::kSignBit);
+            double b[KS];
+#pragma unroll
+            for(int s = 0; s < KS; ++s)
+            {
+                // The panel stores member k = 4 * s + q at (s / 2) * 8 + 2 * q + s % 2.
+                b[s] = exists ? __ldg(row + 8 * (s >> 1) + 2 * kq + (s & 1)) : 0.0;
+            }
+#pragma unroll
+            for(int i = 0; i < MT; ++i)
+            {
+                double y[mma::kAcc] = {};
+#pragma unroll
+                for(int s = 0; s < KS; ++s)
+                {
+                    mma::step(y, a[i][s], b[s]);
+                }
+#pragma unroll
+                for(int r = 0; r < mma::kAcc; ++r)
+                {
+                    const int m = mma::kM * i + mma::c_row(lane, r);
+                    if(row_e >= 0 && m < NMAX)
+                    {
+                        row_tile[row_e * NMAX + m] +=
+                            __longlong_as_double(__double_as_longlong(y[r]) ^ sign);
+                    }
+                }
+            }
+            mma::wave_sync();
+        }
+    }
+    mma::wave_sync();
+    const CliqueLane me = lane_member(tables, parent_id, lane);
+    if(me.active)
+    {
+        flush_tile<NMAX, false>(row_tile,
+                                tile,
+                                tables.tile_rows,
+                                geometry.n_b_bra,
+                                geometry.n_a_bra,
+                                vectors.out_local,
+                                me,
+                                lane);
+    }
+}
+#endif
+
 template <typename F>
 int with_panel_instance(const int bucket, F f)
 {
@@ -769,7 +1089,7 @@ int with_panel_instance(const int bucket, F f)
         return int(cudaErrorInvalidValue);
     }
 }
-#endif // FQ_HAS_PTX_MMA
+#endif // FQ_CLIQUE_MMA
 
 template <typename F>
 int with_clique_instance(const int bucket,
@@ -782,7 +1102,7 @@ int with_clique_instance(const int bucket,
     const auto pick = [&](auto nmax) {
         constexpr int NMAX = decltype(nmax)::value;
         const auto mma_for = [&](auto eb) {
-#if defined(FQ_HAS_PTX_MMA)
+#if defined(FQ_CLIQUE_MMA)
             constexpr int EB = decltype(eb)::value;
             if(distinct_rows)
             {
@@ -852,7 +1172,7 @@ extern "C"
                 {
                     for(const bool mma : {false, true})
                     {
-#if !defined(FQ_HAS_PTX_MMA)
+#if !defined(FQ_CLIQUE_MMA)
                         if(mma)
                         {
                             continue;
@@ -880,7 +1200,7 @@ extern "C"
                     }
                 }
             }
-#if defined(FQ_HAS_PTX_MMA)
+#if defined(FQ_CLIQUE_MMA)
             const int status = with_panel_instance(bucket, [&](auto kernel, auto, int, int) {
                 return int(cudaFuncSetAttribute(
                     kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_bytes));
@@ -899,7 +1219,7 @@ extern "C"
                                      const FqCrossCliqueTables* tables,
                                      void* stream)
     {
-#if !defined(FQ_HAS_PTX_MMA)
+#if !defined(FQ_CLIQUE_MMA)
         (void)geometry;
         (void)vectors;
         (void)tables;
@@ -928,7 +1248,7 @@ extern "C"
                 const std::size_t bytes =
                     clique::shared_bytes(nmax, tables->edges_per_batch, tables->tile_rows);
                 kernel<<<blocks,
-                         fq::launch::kCliqueThreads,
+                         kMmaThreads,
                          bytes,
                          static_cast<cudaStream_t>(stream)>>>(*geometry, *vectors, *tables);
                 return int(cudaGetLastError());
@@ -941,7 +1261,7 @@ extern "C"
                                     const FqCrossCliqueTables* tables,
                                     void* stream)
     {
-#if !defined(FQ_HAS_PTX_MMA)
+#if !defined(FQ_CLIQUE_MMA)
         (void)geometry;
         (void)vectors;
         (void)tables;
@@ -970,7 +1290,7 @@ extern "C"
     int fq_cross_clique_panel_row(const int bucket)
     {
         int row = -1;
-#if defined(FQ_HAS_PTX_MMA)
+#if defined(FQ_CLIQUE_MMA)
         with_panel_instance(bucket, [&](auto, auto, int, const int width) {
             row = width;
             return int(cudaSuccess);
@@ -995,7 +1315,7 @@ extern "C"
             static_cast<unsigned int>((jobs + clique::kWarpsPerBlock - 1) / clique::kWarpsPerBlock);
         const auto cuda_stream = static_cast<cudaStream_t>(stream);
         const bool panel = tables->panel != nullptr;
-#if !defined(FQ_HAS_PTX_MMA)
+#if !defined(FQ_CLIQUE_MMA)
         if(panel || tables->mma != 0)
         {
             return int(cudaErrorInvalidValue);
@@ -1024,7 +1344,7 @@ extern "C"
                     pack<<<pack_grid, 256, 0, cuda_stream>>>(*geometry, vectors->src_in, *tables);
                     const std::size_t bytes = std::size_t(clique::kWarpsPerBlock) *
                                               tables->tile_rows * nmax * sizeof(double);
-                    kernel<<<blocks, fq::launch::kCliqueThreads, bytes, cuda_stream>>>(
+                    kernel<<<blocks, kMmaThreads, bytes, cuda_stream>>>(
                         *geometry, *vectors, *tables);
                     return int(cudaGetLastError());
                 });
@@ -1044,7 +1364,7 @@ extern "C"
                 const std::size_t bytes =
                     clique::shared_bytes(nmax, tables->edges_per_batch, tables->tile_rows);
                 kernel<<<blocks,
-                         fq::launch::kCliqueThreads,
+                         tables->mma != 0 ? kMmaThreads : fq::launch::kCliqueThreads,
                          bytes,
                          static_cast<cudaStream_t>(stream)>>>(*geometry, *vectors, *tables);
                 return int(cudaGetLastError());

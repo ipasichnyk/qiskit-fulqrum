@@ -75,6 +75,12 @@ def library():
         pointer,
         pointer,
     ]
+    lib.fq_test_fp64_mma_shape.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    lib.fq_test_fp64_mma_shape.restype = None
+    lib.fq_test_fp64_mma_tile.argtypes = [pointer, pointer, pointer, i32, pointer]
+    lib.fq_test_fp64_mma_block.argtypes = [pointer, pointer, i32, pointer]
+    lib.fq_test_stage_dma.argtypes = [pointer, i32, pointer]
+    lib.fq_test_stage_dma_masked.argtypes = [pointer, i32, pointer]
     return lib
 
 
@@ -303,3 +309,64 @@ def test_device_bit_walks_match_python_integers(library, n):
         assert c == min(4, len(bits))
         assert low == bits[:4] + [-1] * (4 - min(4, len(bits)))
         assert total == sum(bit + 1 for bit in bits)
+
+
+def mma_shape(library):
+    shape = (ctypes.c_int * 4)()
+    library.fq_test_fp64_mma_shape(shape)
+    return tuple(shape)
+
+
+@pytest.mark.parametrize("steps", [1, 3])
+def test_one_matrix_multiply_tile_is_exact_on_small_integers(library, steps):
+    m, n, k, lanes = mma_shape(library)
+    assert (m, n, k, lanes) in ((8, 8, 4, 32), (16, 16, 4, 64))
+    rng = np.random.default_rng(17 + steps)
+    a = rng.integers(-4, 5, size=(m, k)).astype(np.float64)
+    b = rng.integers(-4, 5, size=(k, n)).astype(np.float64)
+    c = rng.integers(-50, 51, size=(m, n)).astype(np.float64)
+    d = cupy.full((m, n), np.nan)
+    inputs = [cupy.asarray(x) for x in (a, b, c)]
+    run(library.fq_test_fp64_mma_tile(*map(address, inputs), steps, address(d)))
+    np.testing.assert_array_equal(cupy.asnumpy(d), c + steps * (a @ b))
+
+
+@pytest.mark.parametrize("chunks", [1, 2, 3, 5])
+def test_async_lds_dma_staging_copies_every_chunk(library, chunks):
+    # chunks chunks of 512 doubles are DMA-staged into LDS and copied out, with the next
+    # chunk's loads kept in flight across the barrier (stage_dma_wait<1>). On gfx950 this
+    # drives global_load_lds; elsewhere the primitives fall back to synchronous copies and
+    # the result is identical.
+    per = 512
+    total = chunks * per
+    g = np.random.default_rng(chunks * 97).standard_normal(total)
+    out = cupy.full(total, np.nan)
+    run(library.fq_test_stage_dma(address(cupy.asarray(g)), chunks, address(out)))
+    np.testing.assert_array_equal(cupy.asnumpy(out), g)
+
+
+@pytest.mark.parametrize("valid_bytes", [0, 8, 24, 100 * 8, 10**6])
+def test_masked_lds_dma_zero_fills_out_of_range_words(library, valid_bytes):
+    # One wave stages 16 B per lane through a bounds-checked window. Words at or past
+    # valid_bytes, and every lane forced out of range (lane % 7 == 3), read back as
+    # exactly 0.0; in-range words are exact. LDS starts at -7.0, so an untouched slot fails.
+    shape = (ctypes.c_int * 4)()
+    library.fq_test_fp64_mma_shape(shape)
+    lanes = shape[3]
+    g = np.random.default_rng(valid_bytes + 1).standard_normal(2 * lanes)
+    out = cupy.full(2 * lanes, np.nan)
+    run(library.fq_test_stage_dma_masked(address(cupy.asarray(g)), valid_bytes, address(out)))
+    expected = np.where(8 * (np.arange(2 * lanes) + 1) <= valid_bytes, g, 0.0)
+    expected[np.arange(2 * lanes) // 2 % 7 == 3] = 0.0
+    np.testing.assert_array_equal(cupy.asnumpy(out), expected)
+
+
+@pytest.mark.parametrize("depth", [16, 64, 100])
+def test_a_staged_matrix_multiply_block_matches_numpy(library, depth):
+    rng = np.random.default_rng(depth)
+    a = rng.standard_normal((64, depth))
+    b = rng.standard_normal((depth, 64))
+    c = cupy.full((64, 64), np.nan)
+    inputs = [cupy.asarray(x) for x in (a, b)]
+    run(library.fq_test_fp64_mma_block(*map(address, inputs), depth, address(c)))
+    np.testing.assert_allclose(cupy.asnumpy(c), a @ b, rtol=0, atol=1e-13 * depth)

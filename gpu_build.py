@@ -1197,6 +1197,9 @@ def prepare_native_build(command):
             ("distributed", "kernel_resources.json"),
             ("", CUDA_RECORD),
         ]
+        if env_flag("FQ_BUILD_GPU_TESTS"):
+            _build_kernel_test_lib(output)
+            copies.append(("kernels/tests", "libfq_kernel_tests.so"))
         _install_gpu_files(command, output, copies)
         for extension in command.extensions:
             if extension.name.endswith(".kernel_launch"):

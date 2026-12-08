@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "device/mma.hpp"
 #include "device/platform.hpp"
 #include "device/ptx.cuh"
 #include "device/warp.cuh"
@@ -25,6 +26,13 @@ namespace
 {
 
 namespace clique = fq::clique_word;
+
+#if defined(FQ_HAS_PTX_MMA) || defined(FQ_PLATFORM_HIP)
+#    define FQ_LBG_MMA 1
+#endif
+
+// Four items per block, one wave each.
+constexpr int kLbgThreads = 4 * fq::device::mma::kLanes;
 
 template <int NMAX>
 struct LbgPanel
@@ -161,6 +169,104 @@ __global__ void __launch_bounds__(128)
         word = next;
     }
 }
+#else
+// One wave per (parent, segment). Y[e][m] = sum_k P[e][k] C[k][m] for 16 edges e and 16 members m
+// per step, written to out_panel[row(e)][m].
+template <int NMAX>
+__global__ void __launch_bounds__(kLbgThreads)
+    lbg_kernel(const __grid_constant__ FqTileGeometry geometry,
+               const __grid_constant__ FqCrossCliqueTables tables,
+               const __grid_constant__ FqCrossLbgTables lbg)
+{
+    namespace mma = fq::device::mma;
+    using P = LbgPanel<NMAX>;
+    constexpr int MT = (NMAX + mma::kN - 1) / mma::kN;
+    constexpr int KS = NMAX / mma::kK;
+    const int lane = int(threadIdx.x % mma::kLanes);
+    const int col = mma::b_col(lane);
+    const int kq = mma::b_k(lane);
+    const long long item = (long long)blockIdx.x * 4 + threadIdx.x / mma::kLanes;
+    if(item >= (long long)tables.num_parents * lbg.num_segments || __ldg(lbg.nonfinite) != 0)
+    {
+        return;
+    }
+    const int parent = int(item / lbg.num_segments);
+    const int sg = int(item % lbg.num_segments);
+    const int parent_id = __ldg(tables.parent_ids + parent);
+    const int first = __ldg(tables.parent_offsets + parent_id);
+    const int count = __ldg(tables.parent_offsets + parent_id + 1) - first;
+    const auto* members = reinterpret_cast<const unsigned long long*>(tables.members);
+    int k_offset[KS];
+#pragma unroll
+    for(int s = 0; s < KS; ++s)
+    {
+        const int k = mma::kK * s + kq;
+        k_offset[s] =
+            k < count ? clique::member_orbital(__ldg(members + first + k)) * tables.orbitals : -1;
+    }
+    const double* block = tables.coefficients + (long long)__ldg(lbg.segment_pair + sg) *
+                                                    tables.orbitals * tables.orbitals;
+    double c[MT][KS];
+#pragma unroll
+    for(int n = 0; n < MT; ++n)
+    {
+        const int m = mma::kN * n + col;
+        const int mo = m < count ? clique::member_orbital(__ldg(members + first + m)) : -1;
+#pragma unroll
+        for(int s = 0; s < KS; ++s)
+        {
+            c[n][s] = (mo >= 0 && k_offset[s] >= 0) ? __ldg(block + k_offset[s] + mo) : 0.0;
+        }
+    }
+    const auto* words = reinterpret_cast<const unsigned long long*>(lbg.edge_words);
+    const double* panel = tables.panel + (long long)parent * tables.panel_columns * P::kRow;
+    double* out = lbg.out_panel + (long long)parent * geometry.n_b_bra * lbg.out_stride;
+    const int end = __ldg(lbg.segment_end + sg);
+    for(int e0 = __ldg(lbg.segment_begin + sg); e0 < end; e0 += mma::kM)
+    {
+        // A: the panel row of edge e0 + col; the panel stores member k = 4 * s + q at (s / 2) * 8 + 2 * q + s % 2.
+        const bool exists = e0 + col < end;
+        const unsigned long long word = exists ? __ldg(words + e0 + col) : 0ull;
+        const double* row = panel + (long long)clique::tile_word_column(word) * P::kRow;
+        double p[KS];
+#pragma unroll
+        for(int s = 0; s < KS; ++s)
+        {
+            p[s] = exists ? __ldg(row + 8 * (s >> 1) + 2 * kq + (s & 1)) : 0.0;
+        }
+        // The output edges of this lane.
+        unsigned long long out_word[mma::kAcc];
+        bool out_exists[mma::kAcc];
+#pragma unroll
+        for(int r = 0; r < mma::kAcc; ++r)
+        {
+            const int edge = e0 + mma::c_row(lane, r);
+            out_exists[r] = edge < end;
+            out_word[r] = out_exists[r] ? __ldg(words + edge) : 0ull;
+        }
+#pragma unroll
+        for(int n = 0; n < MT; ++n)
+        {
+            double y[mma::kAcc] = {};
+#pragma unroll
+            for(int s = 0; s < KS; ++s)
+            {
+                mma::step(y, p[s], c[n][s]);
+            }
+            const int m = mma::kN * n + col;
+#pragma unroll
+            for(int r = 0; r < mma::kAcc; ++r)
+            {
+                if(out_exists[r] && m < count)
+                {
+                    atomicAdd(out + (long long)clique::tile_word_row(out_word[r]) * lbg.out_stride + m,
+                              __longlong_as_double(__double_as_longlong(y[r]) ^
+                                                   (long long)(out_word[r] & clique::kSignBit)));
+                }
+            }
+        }
+    }
+}
 #endif
 
 __global__ void __launch_bounds__(256)
@@ -190,9 +296,13 @@ __global__ void __launch_bounds__(256)
         __ldg(reinterpret_cast<const unsigned long long*>(tables.members) + first + lane);
     const long long out_sign = (long long)clique::output_sign_bit(member);
     const int alpha = clique::member_alpha(member);
+#if defined(FQ_PLATFORM_HIP)
+    const int column = lane;
+#else
     const int c = lane & 7;
-    const double* yp = lbg.out_panel + (long long)parent * n_rows * lbg.out_stride + (lane & ~7) +
-                       (c & 1) * 4 + (c >> 1);
+    const int column = (lane & ~7) + (c & 1) * 4 + (c >> 1);
+#endif
+    const double* yp = lbg.out_panel + (long long)parent * n_rows * lbg.out_stride + column;
     for(int r = r0; r < r0 + 8 && r < n_rows; ++r)
     {
         const double y = yp[(long long)r * lbg.out_stride];
@@ -334,7 +444,7 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
     }
 }
 
-#if defined(FQ_HAS_PTX_MMA)
+#if defined(FQ_LBG_MMA)
 template <int NMAX>
 int launch_lbg_bucket(const FqTileGeometry* geometry,
                       const FqVectors* vectors,
@@ -357,7 +467,7 @@ int launch_lbg_bucket(const FqTileGeometry* geometry,
         return int(cleared);
     }
     lbg_kernel<NMAX>
-        <<<static_cast<unsigned int>((items + 3) / 4), 128, 0, s>>>(*geometry, *tables, *lbg);
+        <<<static_cast<unsigned int>((items + 3) / 4), kLbgThreads, 0, s>>>(*geometry, *tables, *lbg);
     const long long unpack = (long long)tables->num_parents * ((geometry->n_b_bra + 7) / 8);
     lbg_unpack_kernel<<<static_cast<unsigned int>((unpack + 7) / 8), 256, 0, s>>>(
         *geometry, *vectors, *tables, *lbg);
@@ -426,7 +536,7 @@ extern "C"
         {
             return int(cudaErrorInvalidValue);
         }
-#if !defined(FQ_HAS_PTX_MMA)
+#if !defined(FQ_LBG_MMA)
         (void)geometry;
         (void)vectors;
         (void)stream;

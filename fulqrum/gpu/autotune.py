@@ -260,12 +260,12 @@ def probe_flop_per_byte(
     )
     if status != 0:
         raise RuntimeError(
-            f"FP64 matrix-multiply probe failed with CUDA error {status}"
+            f"FP64 matrix-multiply probe failed with GPU error {status}"
         )
     rate = flops.value / (mma_ms.value * 1e-3)
     bandwidth = copy_bytes.value / (copy_ms.value * 1e-3)
     ratio = rate / bandwidth
-    text = f"probe: DMMA {rate / 1e12:.1f} TFLOPS, copy {bandwidth / 1e12:.2f} TB/s, {ratio:.2f} FLOP per byte"
+    text = f"probe: FP64 MMA {rate / 1e12:.1f} TFLOPS, copy {bandwidth / 1e12:.2f} TB/s, {ratio:.2f} FLOP per byte"
     return ratio, bool(exact.value), text
 
 
@@ -403,11 +403,6 @@ def resolve(
         return result
     result.choices["fp64_mma"] = Choice(mma_fast, mma_source, mma_reason)
     _resolve_mma_levers(settings, result, tier, mma_fast)
-    if device.is_hip and result.choices["mma"].value:
-        result.errors.append(
-            "the FP64 matrix-multiply kernels are not available on AMD; "
-            "unset FQ_FP64_MMA / FQ_AABB_CLIQUE_USE_FP64_MMA"
-        )
     _resolve_memory(settings, result, tier, device, can_split_diagonal)
     _resolve_kernels(settings, result, device, kernels)
     if agree is not None:
@@ -508,8 +503,6 @@ def _fp64_mma_rule(settings: _Settings, device: DeviceFacts, probe) -> tuple:
     umbrella = settings.config.value("FQ_FP64_MMA")
     if umbrella in ("0", "1"):
         return umbrella == "1", "explicit", "FQ_FP64_MMA"
-    if device.is_hip:
-        return False, "rule", f"{device.arch}: no FP64 matrix-multiply kernels on AMD yet"
     if device.capability in FAST_MMA_ARCHS:
         return True, "table", f"{device.arch}: {FAST_MMA_ARCHS[device.capability]}"
     if probe is None:
@@ -771,7 +764,7 @@ def _resolve_kernels(
 
 def probe_for(device: Optional[DeviceFacts]) -> Optional[Callable[[], tuple]]:
 
-    if device is None or device.is_hip or device.capability in FAST_MMA_ARCHS:
+    if device is None or device.capability in FAST_MMA_ARCHS:
         return None
     return probe_flop_per_byte
 

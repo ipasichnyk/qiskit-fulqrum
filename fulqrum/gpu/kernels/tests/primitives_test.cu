@@ -15,8 +15,10 @@
 
 #include "../arms/elements.hpp"
 #include "../device/edge_stream.cuh"
+#include "../device/mma.hpp"
 #include "../device/platform.hpp"
 #include "../device/row_block.cuh"
+#include "../device/stage.hpp"
 #include "../device/tile_index.cuh"
 #include "../device/warp.cuh"
 #include "../formats/edge_word.hpp"
@@ -309,6 +311,194 @@ extern "C"
         {
             return int(cudaErrorInvalidValue);
         }
+        return int(cudaGetLastError());
+    }
+}
+
+namespace
+{
+
+// One wave: d = c + steps * (a @ b) on one kM x kN x kK tile, all row-major.
+__global__ void mma_tile_kernel(
+    const double* a, const double* b, const double* c, const int steps, double* d)
+{
+    namespace mma = fq::device::mma;
+    const int lane = threadIdx.x;
+    const double av = a[mma::a_row(lane) * mma::kK + mma::a_k(lane)];
+    const double bv = b[mma::b_k(lane) * mma::kN + mma::b_col(lane)];
+    double acc[mma::kAcc];
+    for(int r = 0; r < mma::kAcc; ++r)
+    {
+        acc[r] = c[mma::c_row(lane, r) * mma::kN + mma::c_col(lane, r)];
+    }
+    for(int s = 0; s < steps; ++s)
+    {
+        mma::step(acc, av, bv);
+    }
+    for(int r = 0; r < mma::kAcc; ++r)
+    {
+        d[mma::c_row(lane, r) * mma::kN + mma::c_col(lane, r)] = acc[r];
+    }
+}
+
+constexpr int kBlockTile = 64;
+constexpr int kBlockDepth = 16;
+constexpr int kBlockThreads = 256;
+
+// One block: c (64 x 64) = a (64 x depth) @ b (depth x 64), all row-major, staged
+// through shared memory kBlockDepth columns of a and rows of b at a time (plain loads;
+// the DMA staging has its own tests).
+__global__ void __launch_bounds__(kBlockThreads)
+    mma_block_kernel(const double* a, const double* b, const int depth, double* c)
+{
+    namespace mma = fq::device::mma;
+    constexpr int tiles_m = kBlockTile / mma::kM;
+    constexpr int per_wave = tiles_m * (kBlockTile / mma::kN) / (kBlockThreads / mma::kLanes);
+    __shared__ alignas(16) double sa[kBlockTile * kBlockDepth];
+    __shared__ alignas(16) double sb[kBlockDepth * kBlockTile];
+    const int wave = threadIdx.x / mma::kLanes;
+    const int lane = threadIdx.x % mma::kLanes;
+    double acc[per_wave][mma::kAcc] = {};
+    for(int k0 = 0; k0 < depth; k0 += kBlockDepth)
+    {
+        for(int i = threadIdx.x; i < kBlockTile * kBlockDepth; i += kBlockThreads)
+        {
+            const int k = k0 + i % kBlockDepth;
+            sa[i] = k < depth ? a[std::int64_t(i / kBlockDepth) * depth + k] : 0.0;
+        }
+        for(int i = threadIdx.x; i < kBlockDepth * kBlockTile; i += kBlockThreads)
+        {
+            const int k = k0 + i / kBlockTile;
+            sb[i] = k < depth ? b[std::int64_t(k) * kBlockTile + i % kBlockTile] : 0.0;
+        }
+        __syncthreads();
+#pragma unroll
+        for(int t = 0; t < per_wave; ++t)
+        {
+            const int tile = wave * per_wave + t;
+            const int row = (tile % tiles_m) * mma::kM;
+            const int col = (tile / tiles_m) * mma::kN;
+#pragma unroll
+            for(int ks = 0; ks < kBlockDepth; ks += mma::kK)
+            {
+                mma::step(acc[t],
+                          sa[(row + mma::a_row(lane)) * kBlockDepth + ks + mma::a_k(lane)],
+                          sb[(ks + mma::b_k(lane)) * kBlockTile + col + mma::b_col(lane)]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for(int t = 0; t < per_wave; ++t)
+    {
+        const int tile = wave * per_wave + t;
+        const int row = (tile % tiles_m) * mma::kM;
+        const int col = (tile / tiles_m) * mma::kN;
+        for(int r = 0; r < mma::kAcc; ++r)
+        {
+            c[(row + mma::c_row(lane, r)) * kBlockTile + col + mma::c_col(lane, r)] = acc[t][r];
+        }
+    }
+}
+
+// Exercise the asynchronous global->LDS DMA staging primitives: stage several chunks
+// into a double-buffered LDS arena, keeping the next chunk's loads in flight across the
+// barrier (stage_dma_wait<1>) so they overlap. On gfx950 this lowers to global_load_lds;
+// elsewhere the primitives fall back to synchronous copies, so this kernel is a correct
+// copy on every platform (it checks the fallback too). One block, 256 threads; copies
+// `chunks` chunks of 256 double2s (512 doubles) each.
+__global__ void __launch_bounds__(256)
+    stage_dma_kernel(const double* g, int chunks, double* out)
+{
+    namespace dev = fq::device;
+    constexpr int kDoubles = 512; // per chunk (256 double2s)
+    __shared__ alignas(16) double s[2][kDoubles];
+    const int t = threadIdx.x;
+    const auto issue = [&](const int chunk, const int buf) {
+        // The LDS pointer is readfirstlane'd into M0; it is right only because
+        // s[buf] + 2 * t is exactly lane-contiguous 16 B (see stage.hpp).
+        dev::stage_dma_16(s[buf] + 2 * t, g + std::int64_t(chunk) * kDoubles + 2 * t);
+    };
+    if(chunks > 0)
+        issue(0, 0);
+    if(chunks > 1)
+        issue(1, 1);
+    for(int chunk = 0; chunk < chunks; ++chunk)
+    {
+        // Leave the next chunk's loads (one per lane) outstanding, drain this one.
+        if(chunk + 1 < chunks)
+            dev::stage_dma_wait<1>();
+        else
+            dev::stage_dma_wait<0>();
+        __syncthreads();
+        const double* src = s[chunk % 2];
+        double* dst = out + std::int64_t(chunk) * kDoubles;
+        dst[2 * t] = src[2 * t];
+        dst[2 * t + 1] = src[2 * t + 1];
+        __syncthreads();
+        const int next = chunk + 2;
+        if(next < chunks)
+            issue(next, next % 2);
+    }
+}
+
+// One wave DMA-stages 16 B per lane through stage_dma_16_masked, with every lane
+// whose id % 7 == 3 forced fully out of range (voffset 0x7fffffff) and the window cut at
+// `valid_bytes`. Lanes in range copy, the rest must zero-fill. The LDS is pre-filled with
+// -7.0 so an unwritten slot cannot pass as a zero-fill. `shared` is the wave-uniform base.
+__global__ void __launch_bounds__(64)
+    stage_dma_masked_kernel(const double* g, int valid_bytes, double* out)
+{
+    namespace dev = fq::device;
+    constexpr int kLanes = fq::device::mma::kLanes;
+    __shared__ alignas(16) double s[2 * kLanes];
+    const int t = threadIdx.x;
+    s[2 * t] = -7.0;
+    s[2 * t + 1] = -7.0;
+    __syncthreads();
+    const int voffset = (t % 7 == 3) ? 0x7fffffff : t * 16;
+    dev::stage_dma_16_masked(s, g, valid_bytes, voffset);
+    dev::stage_dma_wait<0>();
+    __syncthreads();
+    out[2 * t] = s[2 * t];
+    out[2 * t + 1] = s[2 * t + 1];
+}
+
+} // namespace
+
+extern "C"
+{
+
+    // M, N, K and lanes of one matrix-multiply step on this platform.
+    void fq_test_fp64_mma_shape(int* shape)
+    {
+        shape[0] = fq::device::mma::kM;
+        shape[1] = fq::device::mma::kN;
+        shape[2] = fq::device::mma::kK;
+        shape[3] = fq::device::mma::kLanes;
+    }
+
+    int fq_test_fp64_mma_tile(const double* a, const double* b, const double* c, int steps, double* d)
+    {
+        mma_tile_kernel<<<1, fq::device::mma::kLanes>>>(a, b, c, steps, d);
+        return int(cudaGetLastError());
+    }
+
+    int fq_test_fp64_mma_block(const double* a, const double* b, int depth, double* c)
+    {
+        mma_block_kernel<<<1, kBlockThreads>>>(a, b, depth, c);
+        return int(cudaGetLastError());
+    }
+
+    int fq_test_stage_dma_masked(const double* g, int valid_bytes, double* out)
+    {
+        stage_dma_masked_kernel<<<1, fq::device::mma::kLanes>>>(g, valid_bytes, out);
+        return int(cudaGetLastError());
+    }
+
+    int fq_test_stage_dma(const double* g, int chunks, double* out)
+    {
+        stage_dma_kernel<<<1, 256>>>(g, chunks, out);
         return int(cudaGetLastError());
     }
 }

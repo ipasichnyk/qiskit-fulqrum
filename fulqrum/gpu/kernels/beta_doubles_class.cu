@@ -13,8 +13,10 @@
  */
 #include <cstdint>
 
+#include "device/mma.hpp"
 #include "device/platform.hpp"
 #include "device/ptx.cuh"
+#include "device/stage.hpp"
 #include "device/warp.cuh"
 #include "launch.hpp"
 #include "launch_grid.hpp"
@@ -23,12 +25,23 @@ namespace
 {
 
 constexpr int kAlphas = 64;
+// The HIP kernel double-buffers (global->LDS DMA pipeline, see below); a 3-stage HIP
+// variant was measured slower (LDS 50.7 KB drops occupancy from 4 to 3 blocks/CU). The
+// CUDA path keeps its 3-stage cp.async pipeline. kStages sizes the shared-memory arena.
+#if defined(FQ_PLATFORM_HIP)
+constexpr int kStages = 2;
+#else
 constexpr int kStages = 3;
+#endif
 constexpr int kChunk = 16;
 constexpr int kPitch = kAlphas + 4;
 constexpr int kBlockDoubles = kChunk / 4 * 8 * 32;
 constexpr int kStageDoubles = kBlockDoubles + kChunk * kPitch;
 constexpr int kSharedBytes = kStages * kStageDoubles * 8;
+
+#if defined(FQ_HAS_PTX_MMA) || defined(FQ_PLATFORM_HIP)
+#    define FQ_CLASS_KERNELS 1
+#endif
 
 #if defined(FQ_HAS_PTX_MMA)
 template <bool FALLBACK>
@@ -216,6 +229,218 @@ __global__ void __launch_bounds__(256, 4)
 }
 #endif
 
+#if defined(FQ_PLATFORM_HIP)
+// 256 threads are four wavefronts; wave w owns output rows 16 * w ... 16 * w + 15 and all 64 alphas.
+template <bool FALLBACK>
+__global__ void __launch_bounds__(256, 4)
+    beta_doubles_class_kernel(const FqTileGeometry geometry,
+                              const FqVectors vectors,
+                              const FqBetaDoubleClassTables tables)
+{
+    namespace mma = fq::device::mma;
+    if((__ldg(tables.nonfinite) != 0) != FALLBACK)
+    {
+        return;
+    }
+    extern __shared__ __align__(128) double stage_memory[];
+    const int n_a = geometry.a_stop - geometry.a_start;
+    const std::int64_t id =
+        (std::int64_t(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+    const std::int64_t per_super = std::int64_t(tables.num_tiles) * tables.alpha_group;
+    const std::int64_t super = id / per_super;
+    const int tile = int((id - super * per_super) / tables.alpha_group);
+    const int column0 = int((super * tables.alpha_group + id % tables.alpha_group) * kAlphas);
+    if(column0 >= n_a)
+    {
+        return;
+    }
+    const int wave = threadIdx.x / mma::kLanes, lane = threadIdx.x % mma::kLanes;
+    const int4 info = __ldg(reinterpret_cast<const int4*>(tables.tile_info) + tile);
+    const int first_row = info.x, rows = info.y, first_column = info.z, columns = info.w;
+    const std::int64_t block_offset = __ldg(tables.block_offsets + tile);
+    const int chunks = (columns + kChunk - 1) / kChunk;
+    const bool active = wave * mma::kM < rows;
+    constexpr int kTiles = kAlphas / mma::kN;
+    double acc[kTiles][mma::kAcc];
+#pragma unroll
+    for(int t = 0; t < kTiles; ++t)
+#pragma unroll
+        for(int r = 0; r < mma::kAcc; ++r)
+            acc[t][r] = 0.0;
+
+    const int kk = threadIdx.x >> 4, c16 = threadIdx.x & 15;
+
+    // Asynchronous global->LDS DMA pipeline for MI355X (gfx950): each chunk goes straight
+    // into LDS with no register round trip. The A block is two stage_dma_16 per wave
+    // (already lane-contiguous 16 B). Each sx row is one bounds-checked
+    // stage_dma_16_masked, whose buffer-descriptor range check zero-fills like cp.async's
+    // src-size = 0. The LDS base of a DMA is a wave-uniform scalar (M0) and the lane
+    // stride is implicit, so each wave owns four whole sx rows: 32 active lanes x 16 B =
+    // one 64-double row, descriptor base = that row's pointer (so no 4 GiB window problem,
+    // kPitch stays 68). Per wave per chunk that is exactly 6 vmcnt-tracked instructions,
+    // and no other vector load may sit between a DMA issue and its wait.
+    constexpr int kaRegs = kBlockDoubles / 2 / 256; // 16 B A copies per thread
+    constexpr int kRowsPerWave = kChunk / 4;        // 4 waves
+    static_assert(kRowsPerWave * 4 == kChunk, "four waves own the sx rows of a chunk");
+    const int wave_u = __builtin_amdgcn_readfirstlane(wave);
+    const std::int64_t src_stride = geometry.n_alpha_src_compact;
+    const int span = n_a - column0 < kAlphas ? n_a - column0 : kAlphas; // column0 < n_a
+    // Slot lookups are dependent global loads (col_members -> beta_src_slot), i.e. vector
+    // memory ops that share vmcnt with the DMA. ISA inspection showed the compiler does
+    // not make them scalar and drains vmcnt(0) after each one, so they are issued as a
+    // separate step while the previous chunk's DMA is already being drained anyway, and
+    // never between a DMA issue and its wait.
+    struct Slots
+    {
+        int v[kRowsPerWave];
+    };
+    const auto lookup = [&](const int chunk) {
+        // Lanes 0..3 fetch the wave's four rows in one pair of dependent loads (two
+        // latencies per chunk instead of eight); the slots are then broadcast.
+        const int k = chunk * kChunk + wave_u * kRowsPerWave + (lane & (kRowsPerWave - 1));
+        const int slot_lane =
+            k < columns
+                ? __ldg(vectors.beta_src_slot + __ldg(tables.col_members + first_column + k))
+                : -1;
+        Slots sl;
+#pragma unroll
+        for(int r = 0; r < kRowsPerWave; ++r)
+        {
+            sl.v[r] = __builtin_amdgcn_readlane(slot_lane, r);
+        }
+        return sl;
+    };
+    const auto stage_issue = [&](const int chunk, const int buffer, const Slots& sl) {
+        double* sa = stage_memory + buffer * kStageDoubles;
+        double* sx = sa + kBlockDoubles;
+        const double* ga = tables.blocks + block_offset + std::int64_t(chunk) * kBlockDoubles;
+#pragma unroll
+        for(int t = 0; t < kaRegs; ++t)
+        {
+            const int i = 2 * (threadIdx.x + t * 256);
+            fq::device::stage_dma_16(sa + i, ga + i);
+        }
+#pragma unroll
+        for(int r = 0; r < kRowsPerWave; ++r)
+        {
+            const int krow = wave_u * kRowsPerWave + r;
+            const int slot = sl.v[r];
+            const double* row = vectors.src_in + (slot >= 0 ? std::int64_t(slot) * src_stride : 0) +
+                                geometry.a_start + column0;
+            if(lane < 32)
+            {
+                fq::device::stage_dma_16_masked(
+                    sx + krow * kPitch, row, slot >= 0 ? 8 * span : 0, lane * 16);
+            }
+        }
+    };
+    // The tile blocks hold A in a lane-contiguous layout: within a 256-double CHUNK/4
+    // block, A[r][k] is at (r / 16) * 64 + (k % 4) * 16 + r % 16, so the 16 lanes of an
+    // MFMA A operand (fixed a_k, a_row = lane & 15) read 16 contiguous doubles with no
+    // LDS bank conflicts. doubles_classes.py packs the blocks to match.
+    const auto a_at = [](const double* sa, const int r, const int k) {
+        return sa[(k >> 2) * 256 + (r >> 4) * 64 + (k & 3) * 16 + (r & 15)];
+    };
+    if(0 < chunks)
+    {
+        stage_issue(0, 0, lookup(0));
+    }
+    for(int chunk = 0; chunk < chunks; ++chunk)
+    {
+        // Look up the next chunk's slots while this chunk's DMA is still landing, drain
+        // the DMA, then the barrier makes every wave's rows visible and proves the other
+        // buffer is free to refill. The DMA issues are the last vector-memory ops before
+        // the compute, which has none.
+        Slots next_slots{};
+        if(chunk + 1 < chunks)
+        {
+            next_slots = lookup(chunk + 1);
+        }
+        fq::device::stage_dma_wait<0>();
+        __syncthreads();
+        if(chunk + 1 < chunks)
+        {
+            stage_issue(chunk + 1, (chunk + 1) % kStages, next_slots);
+        }
+        const double* sa = stage_memory + (chunk % kStages) * kStageDoubles;
+        const double* sx = sa + kBlockDoubles;
+        bool not_finite = false;
+        if(FALLBACK)
+        {
+#pragma unroll
+            for(int j = 0; j < kAlphas / 16; ++j)
+            {
+                not_finite = not_finite || !isfinite(sx[kk * kPitch + c16 + 16 * j]);
+            }
+            not_finite = __syncthreads_or(not_finite) != 0;
+        }
+        if(!active)
+        {
+            continue;
+        }
+        if(!FALLBACK || !not_finite)
+        {
+#pragma unroll
+            for(int ks = 0; ks < kChunk / mma::kK; ++ks)
+            {
+                const double a = a_at(sa, wave * mma::kM + mma::a_row(lane), ks * mma::kK + mma::a_k(lane));
+                const double* bx = sx + (ks * mma::kK + mma::b_k(lane)) * kPitch + mma::b_col(lane);
+#pragma unroll
+                for(int t = 0; t < kTiles; ++t)
+                {
+                    mma::step(acc[t], a, bx[t * mma::kN]);
+                }
+            }
+            continue;
+        }
+
+        // A non-finite source value: skip zero entries of A so that they cannot turn it into NaN.
+#pragma unroll
+        for(int t = 0; t < kTiles; ++t)
+        {
+#pragma unroll
+            for(int r = 0; r < mma::kAcc; ++r)
+            {
+                const int row = wave * mma::kM + mma::c_row(lane, r);
+                const int col = t * mma::kN + mma::c_col(lane, r);
+                for(int k = 0; k < kChunk; ++k)
+                {
+                    const double a = a_at(sa, row, k);
+                    if(a != 0.0)
+                    {
+                        acc[t][r] = fma(a, sx[k * kPitch + col], acc[t][r]);
+                    }
+                }
+            }
+        }
+    }
+    if(!active)
+    {
+        return;
+    }
+#pragma unroll
+    for(int t = 0; t < kTiles; ++t)
+    {
+#pragma unroll
+        for(int r = 0; r < mma::kAcc; ++r)
+        {
+            const int row = wave * mma::kM + mma::c_row(lane, r);
+            const int c = column0 + t * mma::kN + mma::c_col(lane, r);
+            if(row >= rows || c >= n_a)
+            {
+                continue;
+            }
+            const int b = __ldg(tables.row_members + first_row + row);
+            if(b < geometry.b_start || b >= geometry.b_stop)
+            {
+                continue;
+            }
+            atomicAdd(vectors.out_local + std::int64_t(b - geometry.b_start) * n_a + c, acc[t][r]);
+        }
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(256)
     nonfinite_kernel(const FqTileGeometry geometry, const double* src_in, int* flag)
 {
@@ -288,7 +513,7 @@ cudaError_t transpose(const double* src,
     return cudaGetLastError();
 }
 
-#if defined(FQ_HAS_PTX_MMA)
+#if defined(FQ_CLASS_KERNELS)
 int launch_class(const FqTileGeometry& geometry,
                  const FqVectors& vectors,
                  const FqBetaDoubleClassTables& tables,
@@ -337,7 +562,7 @@ extern "C"
                                      const FqBetaDoubleClassTables* tables,
                                      void* stream)
     {
-#if defined(FQ_HAS_PTX_MMA)
+#if defined(FQ_CLASS_KERNELS)
         return launch_class(*geometry, *vectors, *tables, static_cast<cudaStream_t>(stream));
 #else
         (void)geometry;
@@ -353,7 +578,7 @@ extern "C"
                                       const FqAlphaDoubleClassTables* tables,
                                       void* stream)
     {
-#if !defined(FQ_HAS_PTX_MMA)
+#if !defined(FQ_CLASS_KERNELS)
         (void)geometry;
         (void)vectors;
         (void)tables;

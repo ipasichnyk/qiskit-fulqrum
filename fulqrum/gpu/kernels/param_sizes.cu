@@ -14,7 +14,7 @@
 #include <cstddef>
 
 #include "device/platform.hpp"
-#include "device/ptx.cuh"
+#include "device/mma.hpp"
 #include "launch.hpp"
 
 extern "C"
@@ -79,36 +79,42 @@ namespace
 constexpr int kProbeChains = 8;
 constexpr int kProbeThreads = 256;
 
-#if defined(FQ_HAS_PTX_MMA)
 __global__ void __launch_bounds__(kProbeThreads) probe_mma_kernel(const int iterations, double* out)
 {
-    const int lane = threadIdx.x & 31;
+    namespace mma = fq::device::mma;
+    const int lane = threadIdx.x % mma::kLanes;
     const double a = 1.0 + 1e-9 * lane;
     const double b = 1.0 - 1e-9 * lane;
-    double y[kProbeChains][2];
+    double y[kProbeChains][mma::kAcc];
 #pragma unroll
     for(int c = 0; c < kProbeChains; ++c)
     {
-        y[c][0] = 0.0;
-        y[c][1] = 0.0;
+#pragma unroll
+        for(int r = 0; r < mma::kAcc; ++r)
+        {
+            y[c][r] = 0.0;
+        }
     }
     for(int i = 0; i < iterations; ++i)
     {
 #pragma unroll
         for(int c = 0; c < kProbeChains; ++c)
         {
-            fq::device::dmma_m8n8k4(y[c][0], y[c][1], a, b);
+            mma::step(y[c], a, b);
         }
     }
     double sum = 0.0;
 #pragma unroll
     for(int c = 0; c < kProbeChains; ++c)
     {
-        sum += y[c][0] + y[c][1];
+#pragma unroll
+        for(int r = 0; r < mma::kAcc; ++r)
+        {
+            sum += y[c][r];
+        }
     }
     out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
-#endif
 
 __global__ void __launch_bounds__(kProbeThreads)
     probe_scalar_kernel(const int iterations, double* out)
@@ -143,34 +149,30 @@ __global__ void __launch_bounds__(kProbeThreads)
     out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
 
-#if defined(FQ_HAS_PTX_MMA)
+// One step on small integers, exact in FP64; writes kAcc results then kAcc references per lane.
 __global__ void probe_mma_check_kernel(double* out)
 {
+    namespace mma = fq::device::mma;
     const int lane = threadIdx.x;
-    const int row = lane >> 2;
-    const int k = lane & 3;
-    const double a = double((row + 1) * (k + 2) % 7 - 3);
-    const double b = double((k + 3) * (row + 1) % 5 - 2);
-    double y0 = 0.0;
-    double y1 = 0.0;
-    fq::device::dmma_m8n8k4(y0, y1, a, b);
-    double want[2] = {0.0, 0.0};
-    for(int j = 0; j < 2; ++j)
+    const auto a_at = [](const int row, const int k) { return double((row + 1) * (k + 2) % 7 - 3); };
+    const auto b_at = [](const int k, const int col) { return double((k + 3) * (col + 1) % 5 - 2); };
+    double y[mma::kAcc];
+    for(int r = 0; r < mma::kAcc; ++r)
     {
-        const int col = 2 * (lane & 3) + j;
-        for(int kk = 0; kk < 4; ++kk)
-        {
-            const double av = double((row + 1) * (kk + 2) % 7 - 3);
-            const double bv = double((kk + 3) * (col + 1) % 5 - 2);
-            want[j] += av * bv;
-        }
+        y[r] = 0.0;
     }
-    out[4 * lane + 0] = y0;
-    out[4 * lane + 1] = y1;
-    out[4 * lane + 2] = want[0];
-    out[4 * lane + 3] = want[1];
+    mma::step(y, a_at(mma::a_row(lane), mma::a_k(lane)), b_at(mma::b_k(lane), mma::b_col(lane)));
+    for(int r = 0; r < mma::kAcc; ++r)
+    {
+        double want = 0.0;
+        for(int k = 0; k < mma::kK; ++k)
+        {
+            want += a_at(mma::c_row(lane, r), k) * b_at(k, mma::c_col(lane, r));
+        }
+        out[2 * mma::kAcc * lane + r] = y[r];
+        out[2 * mma::kAcc * lane + mma::kAcc + r] = want;
+    }
 }
-#endif
 
 __global__ void __launch_bounds__(kProbeThreads)
     probe_copy_kernel(const double2* in, double2* out, const long long n)
@@ -261,14 +263,6 @@ extern "C"
                           double* copy_bytes,
                           int* exact)
     {
-#if !defined(FQ_HAS_PTX_MMA)
-        (void)iterations;
-        *mma_ms = *scalar_ms = *copy_ms = 1.0f;
-        *flops = 0.0;
-        *copy_bytes = 1.0;
-        *exact = 0;
-        return int(cudaSuccess);
-#else
         int device = 0;
         int sms = 0;
         int l2 = 0;
@@ -320,21 +314,29 @@ extern "C"
         }
         if(status == cudaSuccess)
         {
-            const double warps = double(blocks) * (kProbeThreads / 32);
-            *flops = warps * steps * kProbeChains * 512.0;
+            namespace mma = fq::device::mma;
+            const double waves = double(blocks) * (kProbeThreads / mma::kLanes);
+            *flops = waves * steps * kProbeChains * (2.0 * mma::kM * mma::kN * mma::kK);
             *copy_bytes = 2.0 * double(n) * sizeof(double2);
-            probe_mma_check_kernel<<<1, 32>>>(out);
-            double host[128];
-            status = cudaMemcpy(host, out, sizeof(host), cudaMemcpyDeviceToHost);
+            probe_mma_check_kernel<<<1, mma::kLanes>>>(out);
+            status = cudaGetLastError();
+            double host[2 * mma::kAcc * mma::kLanes];
+            if(status == cudaSuccess)
+            {
+                status = cudaMemcpy(host, out, sizeof(host), cudaMemcpyDeviceToHost);
+            }
             if(status == cudaSuccess)
             {
                 int same = 1;
-                for(int lane = 0; lane < 32; ++lane)
+                for(int lane = 0; lane < mma::kLanes; ++lane)
                 {
-                    if(host[4 * lane] != host[4 * lane + 2] ||
-                       host[4 * lane + 1] != host[4 * lane + 3])
+                    for(int r = 0; r < mma::kAcc; ++r)
                     {
-                        same = 0;
+                        if(host[2 * mma::kAcc * lane + r] !=
+                           host[2 * mma::kAcc * lane + mma::kAcc + r])
+                        {
+                            same = 0;
+                        }
                     }
                 }
                 *exact = same;
@@ -344,6 +346,5 @@ extern "C"
         cudaFree(copy_in);
         cudaFree(out);
         return int(status);
-#endif
     }
 }
