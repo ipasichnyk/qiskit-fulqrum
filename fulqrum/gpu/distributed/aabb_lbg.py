@@ -13,9 +13,15 @@
 
 from dataclasses import dataclass
 
+import os
+
 import numpy as np
 
+from ..cuda_runtime import built_backend
+
 SEGMENT_WORDS = 128
+ROWBLOCK_ROWS = 256
+LDS_TILE_BYTES = 65536
 UNIFORM_MIN = 16
 RSL_ROWS_PER_JOB = 4
 MAX_ROWS = 65535
@@ -55,6 +61,11 @@ class LbgPlan:
     rsl_panel_rows: int
     scratch_doubles: int
     stats: dict
+    # HIP row-block form (rows_per_block > 0): segment_* are (row block, pair) groups and no
+    # out_panel scratch is used.
+    block_group_ptr: object = None
+    rows_per_block: int = 0
+    num_blocks: int = 0
 
 
 def retile(edge_words, group_offsets, group_pairs, tile_group_offsets, tile_rows):
@@ -100,6 +111,46 @@ def segments(goff, gpair, seg=SEGMENT_WORDS):
     begin = goff[group] + k * seg
     end = np.minimum(begin + seg, goff[group + 1])
     return begin.astype(np.int32), end.astype(np.int32), gpair[group].astype(np.int32)
+
+
+def rowblock_rows(max_out_stride, requested=None):
+    """Output rows per LDS tile block: FQ_LBG_ROWS (default 256), at most what fits in 64 KB."""
+
+    rows = int(requested or os.environ.get("FQ_LBG_ROWS", ROWBLOCK_ROWS))
+    return max(1, min(rows, LDS_TILE_BYTES // (8 * int(max_out_stride))))
+
+
+def rowblock_groups(words, goff, gpair, rows_per_block, n_rows):
+    """Regroup the pair-sorted edges into (row block, pair) groups ordered by row block.
+
+    Returns words (reordered), group begin/end/pair, block_group_ptr (groups of row block b are
+    block_group_ptr[b]:block_group_ptr[b + 1]) and the number of row blocks. Rows stay distinct
+    inside a group because they were distinct inside the pair group.
+    """
+
+    words = np.asarray(words, dtype=np.uint64)
+    pair = np.repeat(np.asarray(gpair, dtype=np.int64), np.diff(np.asarray(goff, dtype=np.int64)))
+    row = ((words >> np.uint64(32)) & np.uint64(0xFFFF)).astype(np.int64)
+    if len(row) and int(row.max()) >= n_rows:
+        raise ValueError("LBG edge row is outside the output rows")
+    block = row // rows_per_block
+    order = np.lexsort((row, pair, block))
+    words, pair, block = words[order], pair[order], block[order]
+    if len(words):
+        starts = np.flatnonzero(np.r_[True, (block[1:] != block[:-1]) | (pair[1:] != pair[:-1])])
+    else:
+        starts = np.zeros(0, np.int64)
+    num_blocks = max(1, -(-int(n_rows) // rows_per_block))
+    per_block = np.bincount(block[starts], minlength=num_blocks)
+    ptr = np.r_[0, np.cumsum(per_block)].astype(np.int32)
+    return (
+        words,
+        starts.astype(np.int32),
+        np.r_[starts[1:], len(words)].astype(np.int32),
+        pair[starts].astype(np.int32),
+        ptr,
+        num_blocks,
+    )
 
 
 def small_cliques(
@@ -192,7 +243,10 @@ def build_plan(
     alpha_strings,
     num_alpha,
     with_rsl=True,
+    rows_per_block=None,
 ):
+    """rows_per_block: output rows per LDS tile block of the HIP kernel (None: FQ_LBG_ROWS or the
+    default on HIP, 0: the out_panel + unpack form; CUDA always uses the latter)."""
 
     import cupy  # noqa: PLC0415
 
@@ -209,14 +263,25 @@ def build_plan(
         host["tile_group_offsets"],
         cross.tile_rows,
     )
-    sb, se, sp = segments(goff, gpair)
-    columns = int((words & np.uint64(0xFFFFFFFF)).max()) + 1 if len(words) else 0
     start = cross.bucket_start
+    strides = [8 * ((8 + 4 * b + 7) // 8) for b in range(len(start) - 1)]
+    if built_backend() != "hip":
+        rows_per_block = 0
+    elif rows_per_block is None:
+        rows_per_block = rowblock_rows(max(strides, default=8))
+    block_group_ptr, num_blocks = None, 0
+    if rows_per_block:
+        words, sb, se, sp, block_group_ptr, num_blocks = rowblock_groups(
+            words, goff, gpair, rows_per_block, n_rows
+        )
+    else:
+        sb, se, sp = segments(goff, gpair)
+    columns = int((words & np.uint64(0xFFFFFFFF)).max()) + 1 if len(words) else 0
     per_parent = []
     for b in range(len(start) - 1):
-        nmax = 8 + 4 * b
-        out_stride = 8 * ((nmax + 7) // 8)
-        per_parent.append((columns * panel_row(b) + n_rows * out_stride, out_stride))
+        # The row-block kernel accumulates in LDS, so it needs no out_panel scratch.
+        out_rows = 0 if rows_per_block else n_rows
+        per_parent.append((columns * panel_row(b) + out_rows * strides[b], strides[b]))
     budget = budget_bytes // 8
     buckets = []
     for b in range(len(start) - 1):
@@ -224,7 +289,7 @@ def build_plan(
         if count == 0:
             continue
         doubles, out_stride = per_parent[b]
-        per = count if not budget else max(1, min(count, budget // doubles))
+        per = count if not budget else max(1, min(count, budget // max(doubles, 1)))
         buckets.append(
             LbgBucket(b, int(start[b]), count, panel_row(b), out_stride, per)
         )
@@ -234,7 +299,12 @@ def build_plan(
     rsl, rsl_doubles, stats = (
         [],
         0,
-        dict(lbg_words=int(len(words)), segments=int(len(sb)), columns=columns),
+        dict(
+            lbg_words=int(len(words)),
+            segments=int(len(sb)),
+            columns=columns,
+            rows_per_block=int(rows_per_block),
+        ),
     )
     groups = {}
     if with_rsl and cross.residual_edges:
@@ -303,4 +373,7 @@ def build_plan(
         int(n_src_rows),
         max(lbg_doubles, rsl_doubles),
         stats,
+        None if block_group_ptr is None else cupy.asarray(block_group_ptr),
+        int(rows_per_block),
+        int(num_blocks),
     )

@@ -128,6 +128,15 @@ def _build_hip_rdm_lib(output_dir):
     )
 
 
+def _build_hip_dense_gemm_lib(output_dir):
+    _build_hip_library(
+        output_dir,
+        "libdense_gemm.so",
+        DENSE_GEMM_KERNEL_SOURCES,
+        "dense tall-GEMM HIP library",
+    )
+
+
 def _build_hip_dist_lib(output_dir):
     out = _build_hip_library(
         output_dir,
@@ -493,6 +502,11 @@ FULL_STRS_KERNEL_SOURCES = [
 RDM_KERNEL_SOURCES = [
     os.path.join("fulqrum", "gpu", "kernels", "rdm", name)
     for name in ("same_spin.cu", "one_body.cu", "alpha_beta.cu", "param_sizes.cu")
+]
+
+# HIP-only; see dense_tall_gemm.cpp and patches/primme/fq_tall_gemm.patch.
+DENSE_GEMM_KERNEL_SOURCES = [
+    os.path.join("fulqrum", "gpu", "eigensolver", "dense_tall_gemm.cpp"),
 ]
 
 
@@ -1188,12 +1202,14 @@ def prepare_native_build(command):
         output.mkdir(parents=True, exist_ok=True)
         _build_hip_dist_lib(output)
         _build_hip_rdm_lib(output)
+        _build_hip_dense_gemm_lib(output)
         (output / CUDA_RECORD).write_text(
             json.dumps({"backend": backend}, indent=1) + "\n"
         )
         copies = [
             ("distributed", "libdist_matvec_cuda.so"),
             ("rdm", "librdm_cuda.so"),
+            ("eigensolver", "libdense_gemm.so"),
             ("distributed", "kernel_resources.json"),
             ("", CUDA_RECORD),
         ]
@@ -1204,6 +1220,12 @@ def prepare_native_build(command):
         for extension in command.extensions:
             if extension.name.endswith(".kernel_launch"):
                 extension.library_dirs = [str(output)]
+            elif extension.name.endswith("._primme_mpi"):
+                # Satisfies the weak symbol fq_primme_gemm_dhd_tall_f64 from
+                # patches/primme/fq_tall_gemm.patch; both .so land in fulqrum/gpu/eigensolver/.
+                extension.library_dirs.append(str(output))
+                extension.libraries.append(":libdense_gemm.so")
+                extension.extra_link_args.append("-Wl,-rpath,$ORIGIN")
 
 
 def prune_inplace_native(extensions):
@@ -1219,6 +1241,7 @@ def prune_inplace_native(extensions):
             "distributed/kernel_resources.json",
             "full_strs/libfull_strs_cuda.so",
             "rdm/librdm_cuda.so",
+            "eigensolver/libdense_gemm.so",
             "kernels/tests/libfq_kernel_tests.so",
             CUDA_RECORD,
         ):

@@ -24,6 +24,7 @@ include gpu_build.py
 recursive-include fulqrum/gpu *.cu *.cuh *.hpp
 include fulqrum/gpu/eigensolver/host_dense.cpp fulqrum/gpu/eigensolver/host_gemv.cpp
 include fulqrum/gpu/eigensolver/managed_basis.cpp fulqrum/gpu/eigensolver/dense_gpu_offload.cpp
+include fulqrum/gpu/eigensolver/dense_tall_gemm.cpp
 recursive-include patches/primme *.patch
 # Ship the pinned PRIMME sources, including header-generation tools, for GPU sdists.
 include third-party/primme/makefile third-party/primme/Make_flags

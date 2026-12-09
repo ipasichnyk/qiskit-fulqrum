@@ -211,6 +211,12 @@ struct FqCrossLbgTables
     const std::int32_t* nonfinite;
     std::int32_t num_segments;
     std::int32_t out_stride;
+    // Row-block mode (HIP): the segments are the (row block, pair) groups, ordered by row block;
+    // block_group_ptr[b]..[b + 1] are the groups of output rows [b * rows_per_block, (b + 1) *
+    // rows_per_block). rows_per_block == 0 selects the out_panel + unpack path.
+    const std::int32_t* block_group_ptr;
+    std::int32_t rows_per_block;
+    std::int32_t num_blocks;
 };
 
 struct FqCrossRslTables
@@ -327,5 +333,5 @@ static_assert(sizeof(FqSinglesBuildTables) == 72, "FqSinglesBuildTables layout c
 static_assert(sizeof(FqDoublesBuildTables) == 80, "FqDoublesBuildTables layout changed");
 static_assert(sizeof(FqBetaDoubleClassTables) == 56, "FqBetaDoubleClassTables layout changed");
 static_assert(sizeof(FqAlphaDoubleClassTables) == 120, "FqAlphaDoubleClassTables layout changed");
-static_assert(sizeof(FqCrossLbgTables) == 56, "FqCrossLbgTables layout changed");
+static_assert(sizeof(FqCrossLbgTables) == 72, "FqCrossLbgTables layout changed");
 static_assert(sizeof(FqCrossRslTables) == 96, "FqCrossRslTables layout changed");
