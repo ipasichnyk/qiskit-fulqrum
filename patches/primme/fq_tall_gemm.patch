@@ -1,0 +1,35 @@
+diff --git a/src/linalg/cublas_wrapper.c b/src/linalg/cublas_wrapper.c
+index af1e1e8..c9cffef 100644
+--- a/src/linalg/cublas_wrapper.c
++++ b/src/linalg/cublas_wrapper.c
+@@ -457,6 +457,30 @@
+ 
+    if (m == 0 || n == 0) return 0;
+ 
++#if defined(USE_DOUBLE_CUBLAS)
++   /* Fulqrum: this call is tall and skinny (X=V*h, Y=W*h, ortho.c panel updates); see
++    * fulqrum/gpu/eigensolver/dense_tall_gemm.cpp and findings.md Sections 12-13. The weak
++    * symbol only resolves in Fulqrum's HIP build (gpu_build.py links libdense_gemm.so
++    * into _primme_mpi), so this is unconditionally on there and a no-op elsewhere - no env
++    * var, no opt-out. */
++   {
++      extern int fq_primme_gemm_dhd_tall_f64(void *gpu_handle, const char *transa,
++            const char *transb, int m, int n, int k, double alpha, const double *a, int lda,
++            const double *b, int ldb, double beta, double *c, int ldc) __attribute__((weak));
++      if (fq_primme_gemm_dhd_tall_f64) {
++         GPUBLAS_SYMBOL(Handle_t) gpu_handle = *(GPUBLAS_SYMBOL(Handle_t) *)ctx.queue;
++         int fq_rc = fq_primme_gemm_dhd_tall_f64((void *)gpu_handle, transa, transb, m, n, k,
++               (double)alpha, (const double *)a, lda, (const double *)b, ldb, (double)beta,
++               (double *)c, ldc);
++         if (fq_rc == 0) {
++            return 0;
++         }
++         /* fq_rc < 0: hard error, abort. fq_rc > 0: shape not handled, fall through. */
++         CHKERR(fq_rc < 0 ? fq_rc : 0);
++      }
++   }
++#endif
++
+    int mb = (*transb == 'N' || *transb == 'n') ? k : n;
+    int nb = (*transb == 'N' || *transb == 'n') ? n : k;
+ 

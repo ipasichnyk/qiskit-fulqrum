@@ -1574,7 +1574,7 @@ def test_cross_clique_panel_kernel_falls_back_on_a_non_finite_source(nan):
     )
 
 
-def run_lbg_case(case, tile_rows, per_launch=None):
+def run_lbg_case(case, tile_rows, per_launch=None, rows_per_block=0):
     from fulqrum.gpu.distributed import aabb_lbg
 
     shared_limit = clique_shared_limit(shared_per_block_limit())
@@ -1587,7 +1587,13 @@ def run_lbg_case(case, tile_rows, per_launch=None):
         groups["tile_group_ptr"],
         tile_rows,
     )
-    begin, end, pair = aabb_lbg.segments(goff, gpair)
+    if rows_per_block:
+        words, begin, end, pair, block_ptr, num_blocks = aabb_lbg.rowblock_groups(
+            words, goff, gpair, rows_per_block, case["n_rows"]
+        )
+    else:
+        begin, end, pair = aabb_lbg.segments(goff, gpair)
+        block_ptr, num_blocks = np.zeros(1, np.int32), 0
     device = {
         name: cupy.asarray(value)
         for name, value in (
@@ -1605,6 +1611,7 @@ def run_lbg_case(case, tile_rows, per_launch=None):
             ("begin", begin),
             ("end", end),
             ("pair", pair),
+            ("block_ptr", block_ptr),
         )
     }
     flag = cupy.zeros(1, dtype=cupy.int32)
@@ -1635,7 +1642,11 @@ def run_lbg_case(case, tile_rows, per_launch=None):
         row = kernel_launch.clique_panel_row(bucket)
         stride = 8 * ((8 + 4 * bucket + 7) // 8)
         per = count if per_launch is None else per_launch
-        scratch = cupy.zeros(per * (columns * row + case["n_rows"] * stride))
+        # The row-block kernel needs no out_panel scratch; the guard rows catch out-of-range writes.
+        panel_only = per * columns * row
+        scratch = cupy.zeros(
+            panel_only + (0 if rows_per_block else per * case["n_rows"] * stride) + 4096
+        )
 
         def tables(first, n):
             return (
@@ -1678,6 +1689,9 @@ def run_lbg_case(case, tile_rows, per_launch=None):
                 stride,
                 address(flag),
                 0,
+                address(device["block_ptr"]) if rows_per_block else 0,
+                rows_per_block,
+                num_blocks,
             )
         kernel_launch.launch_cross_clique_gated(
             geometry, address(device["x"]), address(device["out"]), tables(0, count), 0
@@ -1699,6 +1713,77 @@ def test_cross_lbg_matches_the_cross_edge_formula(tile_rows, per_launch):
         np.testing.assert_allclose(
             out, case["expected"], rtol=1e-13, atol=1e-13 * scale
         )
+
+
+needs_hip = pytest.mark.skipif(
+    built_backend() != "hip", reason="the row-block LBG kernel is HIP-only"
+)
+
+
+@needs_matrix_cores
+@needs_hip
+@pytest.mark.parametrize("per_launch", [None, 2])
+@pytest.mark.parametrize("rows_per_block", [1, 3, 8, 64, 256])
+def test_cross_lbg_rowblock_matches_the_cross_edge_formula(rows_per_block, per_launch):
+    case = clique_case(np.random.default_rng(97), False, 8, distinct=True)
+    assert case["groups"]["distinct_rows"]
+    scale = np.abs(case["expected"]).max()
+    for _ in range(2):
+        out, flag = run_lbg_case(case, 8, per_launch, rows_per_block)
+        assert flag == 0
+        np.testing.assert_allclose(
+            out, case["expected"], rtol=1e-13, atol=1e-13 * scale
+        )
+
+
+@needs_matrix_cores
+@needs_hip
+@pytest.mark.parametrize("nan", ["hidden", "visible"])
+def test_cross_lbg_rowblock_falls_back_on_a_non_finite_source(nan):
+    case = clique_case(np.random.default_rng(98), False, 8, nan=nan, distinct=True)
+    if not case["groups"]["distinct_rows"]:
+        pytest.skip("case without distinct rows")
+    out, flag = run_lbg_case(case, 8, 2, 16)
+    assert flag == 1
+    expected = case["expected"]
+    np.testing.assert_array_equal(np.isnan(out), np.isnan(expected))
+    finite = ~np.isnan(expected)
+    np.testing.assert_allclose(
+        out[finite],
+        expected[finite],
+        rtol=1e-13,
+        atol=1e-13 * np.abs(expected[finite]).max(),
+    )
+
+
+@needs_hip
+def test_rowblock_groups_partition_the_edges_by_row_block_and_pair():
+    from fulqrum.gpu.distributed import aabb_lbg
+
+    rng = np.random.default_rng(5)
+    n_rows, rows_per_block = 37, 8
+    gpair = np.array([4, 9, 2], np.int32)
+    lengths = np.array([20, 0, 13])
+    goff = np.r_[0, np.cumsum(lengths)]
+    words = np.zeros(goff[-1], np.uint64)
+    for g, pair in enumerate(gpair):
+        rows = np.sort(rng.choice(n_rows, lengths[g], replace=False))
+        words[goff[g] : goff[g + 1]] = (rows.astype(np.uint64) << np.uint64(32)) | np.uint64(g)
+    out, begin, end, pair, ptr, num_blocks = aabb_lbg.rowblock_groups(
+        words, goff, gpair, rows_per_block, n_rows
+    )
+    assert num_blocks == 5 and len(ptr) == 6 and ptr[-1] == len(begin)
+    assert sorted(out.tolist()) == sorted(words.tolist())
+    rows = ((out >> np.uint64(32)) & np.uint64(0xFFFF)).astype(int)
+    for b in range(num_blocks):
+        for g in range(ptr[b], ptr[b + 1]):
+            r = rows[begin[g] : end[g]]
+            assert (r // rows_per_block == b).all() and len(set(r)) == len(r)
+            assert (out[begin[g] : end[g]] & np.uint64(0xFFFFFFFF) == np.uint64(
+                np.flatnonzero(gpair == pair[g])[0]
+            )).all()
+    with pytest.raises(ValueError):
+        aabb_lbg.rowblock_groups(words, goff, gpair, rows_per_block, 10)
 
 
 @needs_matrix_cores

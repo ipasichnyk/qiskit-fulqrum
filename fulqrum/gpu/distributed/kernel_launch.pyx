@@ -189,6 +189,9 @@ cdef extern from "../kernels/formats/params.hpp":
         const int32_t* nonfinite
         int32_t num_segments
         int32_t out_stride
+        const int32_t* block_group_ptr
+        int32_t rows_per_block
+        int32_t num_blocks
 
     cdef struct FqCrossRslTables:
         const int32_t* block_first
@@ -806,7 +809,8 @@ def launch_cross_clique_pack(tuple geometry, uintptr_t src_in, tuple clique, uin
 
 def launch_cross_lbg(tuple geometry, uintptr_t src_in, uintptr_t out_local, tuple clique, uintptr_t edge_words,
                      uintptr_t segment_begin, uintptr_t segment_end, uintptr_t segment_pair, int num_segments,
-                     uintptr_t out_panel, int out_stride, uintptr_t nonfinite, uintptr_t stream):
+                     uintptr_t out_panel, int out_stride, uintptr_t nonfinite, uintptr_t stream,
+                     uintptr_t block_group_ptr=0, int rows_per_block=0, int num_blocks=0):
 
 
     cdef FqTileGeometry tile = _geometry(geometry)
@@ -822,6 +826,9 @@ def launch_cross_lbg(tuple geometry, uintptr_t src_in, uintptr_t out_local, tupl
     lbg.nonfinite = <const int32_t*> nonfinite
     lbg.num_segments = num_segments
     lbg.out_stride = out_stride
+    lbg.block_group_ptr = <const int32_t*> block_group_ptr
+    lbg.rows_per_block = rows_per_block
+    lbg.num_blocks = num_blocks
     cdef int status
     with nogil:
         status = fq_launch_cross_lbg(&tile, &vectors, &tables, &lbg, <void*> stream)
