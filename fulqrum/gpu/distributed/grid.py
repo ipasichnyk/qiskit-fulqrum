@@ -17,6 +17,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
+import os
+
 import numpy as np
 
 from .dist_matvec import TileClass, _split_ranges_even
@@ -25,6 +27,42 @@ from .tile_discovery import _tile_source_needed
 
 Range = tuple[int, int]
 Tile = tuple[int, int, int, int, int, int]
+
+
+def _connectivity_degrees(strings, chunk: int = 2048) -> Optional[np.ndarray]:
+    """Per-string count of set members one or two excitations away.
+
+    Same-spin single and double excitations change 2 or 4 bits of an occupation string, so the
+    count is the number of strings at Hamming distance 2 or 4. Returns None for keys wider than
+    one word (the caller then keeps the even split).
+    """
+
+    arr = np.asarray(strings)
+    if arr.ndim == 2:
+        if arr.shape[1] != 1:
+            return None
+        arr = arr[:, 0]
+    arr = arr.astype(np.uint64, copy=False)
+    out = np.empty(arr.shape[0], dtype=np.int64)
+    for start in range(0, arr.shape[0], chunk):
+        dist = np.bitwise_count(arr[start : start + chunk, None] ^ arr[None, :])
+        out[start : start + chunk] = ((dist == 2) | (dist == 4)).sum(axis=1)
+    return out
+
+
+def _split_ranges_weighted(weights: np.ndarray, parts: int) -> list[Range]:
+    """Contiguous ranges whose summed weight is as equal as possible (every range non-empty)."""
+
+    n = int(weights.shape[0])
+    cum = np.concatenate([[0.0], np.cumsum(weights, dtype=np.float64)])
+    cuts = [0]
+    for k in range(1, parts):
+        target = cum[-1] * k / parts
+        cut = int(np.searchsorted(cum, target))
+        cut = min(max(cut, cuts[-1] + 1), n - (parts - k))
+        cuts.append(cut)
+    cuts.append(n)
+    return [(cuts[i], cuts[i + 1]) for i in range(parts)]
 
 
 @dataclass(frozen=True)
@@ -40,12 +78,23 @@ class TileGrid:
     ) -> "TileGrid":
 
         n_a, n_b = len(alpha_strings), len(beta_strings)
-        return cls(
-            p_alpha,
-            p_beta,
-            tuple(_split_ranges_even(n_a, p_alpha)),
-            tuple(_split_ranges_even(n_b, p_beta)),
-        )
+        alpha_ranges = _split_ranges_even(n_a, p_alpha)
+        beta_ranges = _split_ranges_even(n_b, p_beta)
+        # FQ_GRID_BALANCE=degree: cut axes by summed degree, not string count.
+        if os.environ.get("FQ_GRID_BALANCE", "") == "degree":
+            ranges = []
+            for strings, parts, even in (
+                (alpha_strings, p_alpha, alpha_ranges),
+                (beta_strings, p_beta, beta_ranges),
+            ):
+                degrees = _connectivity_degrees(strings) if parts > 1 else None
+                if degrees is None:
+                    ranges.append(even)
+                else:
+                    weights = degrees + float(degrees.mean())
+                    ranges.append(_split_ranges_weighted(weights, parts))
+            alpha_ranges, beta_ranges = ranges
+        return cls(p_alpha, p_beta, tuple(alpha_ranges), tuple(beta_ranges))
 
     @property
     def size(self) -> int:
