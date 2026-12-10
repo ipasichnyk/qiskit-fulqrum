@@ -38,6 +38,7 @@ srun --mpi=pmix -n 8 python3 run_fulqrum_gpu_diagonalization.py \
 | `--beta-dets` | the alpha strings | beta half strings, one per line |
 | `-r`, `--residual-norm` | `1e-3` | residual norm tolerance of the eigensolver |
 | `--nroots` | `1` | number of eigenpairs |
+| `--max-matvecs` | no limit | stop the eigensolver after this many matvecs |
 | `--gpu-eigsh` | `0` | run the eigensolver's linear algebra on the GPU (`1`) or the host (`0`); matvecs run on the GPU either way |
 | `--grid` | automatic | process grid `PxQ` (alpha × beta ranks), with `P*Q` equal to the number of ranks |
 | `--rdm` | `0` | also compute the ground state's 1-RDM (`1`) or 1- and 2-RDMs (`2`) |
@@ -50,6 +51,25 @@ with the Hamiltonian's diagonal.
 With `--out`, the `.npz` file holds `energies`, and with `--rdm` also
 `gamma_a`, `gamma_b` (1-RDMs) and `G_aa`, `G_ab`, `G_bb` (2-RDMs), in PySCF's
 `make_rdm12s(reorder=True)` convention.
+
+## Load balance and exchange (optional)
+
+Two environment variables, both off by default, can shorten the matvec on a
+2D process grid. Set them identically on every rank.
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `FQ_GRID_ORDER` | `dealt` or `dealt:K` (for example `dealt:2048`) | Deals the half strings to the grid parts by estimated work, in runs of `K` consecutive strings, so every rank gets a similar load. Energies are unchanged. Very short runs lose kernel efficiency and very long ones balance poorly; try a few `K` between 1024 and 8192. |
+| `FQ_EXCHANGE` | `allgather` | Exchanges all tiles with one RCCL/NCCL allgather instead of the ring. Needs the `rccl` or `nccl` backend and memory for one tile per rank. |
+| `FQ_GRID_ORDER_COEFFS` | `c_a_d,c_b_d,c_ss` | Work-model coefficients for `dealt`. The built-in values were calibrated on one system; override them for a very different one. |
+
+```bash
+export FQ_GRID_ORDER=dealt:2048 FQ_EXCHANGE=allgather
+```
+
+With `FQ_GRID_ORDER`, the order of the vector entries differs from the sorted
+string order, so code that reads the eigenvector by global index needs the
+string order of each rank. The example script does not.
 
 ## Slurm script
 

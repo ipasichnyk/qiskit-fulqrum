@@ -85,7 +85,8 @@ def window_steps(hops, double_buffer):
 EXCHANGE_AUTO = "auto"
 EXCHANGE_RING = "ring"
 EXCHANGE_TWO_LEVEL = "two_level"
-EXCHANGE_MODES = (EXCHANGE_AUTO, EXCHANGE_RING, EXCHANGE_TWO_LEVEL)
+EXCHANGE_ALLGATHER = "allgather"
+EXCHANGE_MODES = (EXCHANGE_AUTO, EXCHANGE_RING, EXCHANGE_TWO_LEVEL, EXCHANGE_ALLGATHER)
 
 
 def exchange_mode(environ):
@@ -117,6 +118,10 @@ def choose_exchange(mode, nccl_on_every_rank, domains, host_mpi_on_every_rank=Fa
 
     if mode == EXCHANGE_RING:
         return EXCHANGE_RING, "FQ_EXCHANGE=ring"
+    if mode == EXCHANGE_ALLGATHER:
+        if not nccl_on_every_rank:
+            raise ValueError("FQ_EXCHANGE=allgather cannot run: it needs the NCCL/RCCL backend on every rank")
+        return EXCHANGE_ALLGATHER, "FQ_EXCHANGE=allgather"
     obstacle = two_level_obstacle(
         nccl_on_every_rank, domains, host_mpi_on_every_rank, mode == EXCHANGE_TWO_LEVEL
     )

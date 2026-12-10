@@ -55,7 +55,9 @@ from .rank_agreement import (
     raise_on_every_rank,
     run_on_every_rank,
 )
+from .string_order import coefficients, dealt_arrays, parse_order
 from .exchange_plan import (
+    EXCHANGE_ALLGATHER,
     EXCHANGE_RING,
     EXCHANGE_TWO_LEVEL,
     _hierarchical_exchange_plan,
@@ -689,6 +691,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._exchange_reason = ""
         self._exchange_digest = ""
         self._hierarchical_exchange_active = False
+        self._allgather_exchange_active = False
         self._hierarchical_lean_ring_active = False
         self._matvec_alias_xy_enabled = True
         self._autotune = self._resolve_settings()
@@ -1481,10 +1484,24 @@ class TileGPUResidentHamiltonian(LinearOperator):
 
             widths = tuple(64 * words for words in self._key_words)
             alpha_arr, beta_arr = _pack_half_strs_to_uint64(alpha, beta, widths)
-        return tuple(
+        arrays = tuple(
             sort_strings(with_words(strings, words))
             for strings, words in zip((alpha_arr, beta_arr), self._key_words)
         )
+        # FQ_GRID_ORDER=dealt[:K] (default off): deal strings to the tile parts by modelled work, each
+        # part sorted, parts concatenated. Part sizes equal the even split, so TileGrid.build is unchanged.
+        spec = os.environ.get("FQ_GRID_ORDER", "")
+        coeffs = coefficients()
+        # Every rank derives the order itself, so all ranks must agree on it (also when only some set it).
+        check_same_settings(
+            self._comm,
+            {"order": (spec or "").strip().lower(), "coeffs": list(coeffs)},
+            "FQ_GRID_ORDER / FQ_GRID_ORDER_COEFFS",
+        )
+        run = parse_order(spec)
+        if run is not None:
+            arrays = dealt_arrays(*arrays, *self._process_grid, run, coeffs)
+        return arrays
 
     @staticmethod
     def _estimate_operator_bytes(hsub) -> int:
@@ -1568,6 +1585,25 @@ class TileGPUResidentHamiltonian(LinearOperator):
         two_level_possible = nccl_on_every_rank or (
             host_mpi_on_every_rank and self._exchange_mode == EXCHANGE_TWO_LEVEL
         )
+        if self._exchange_mode == EXCHANGE_ALLGATHER:
+            # One allgather over the world communicator; reuses the "non-ring" flag so the ring pools and
+            # pinned staging are not allocated. Tiles are padded to the largest tile (equal for dealt order).
+            self._exchange_name, self._exchange_reason = choose_exchange(
+                self._exchange_mode, nccl_on_every_rank, None, host_mpi_on_every_rank
+            )
+            tile_elems = [
+                int((a1 - a0) * (b1 - b0))
+                for a0, a1, b0, b1, _ca, _cb in self._rank_tiles
+            ]
+            self._hierarchical_max_tile_elems = max(tile_elems, default=0)
+            self._allgather_exchange_active = True
+            self._hierarchical_exchange_active = True
+            padded = self._hierarchical_max_tile_elems * len(tile_elems)
+            self._exchange_reason += (
+                f"; tile elements {min(tile_elems)}..{max(tile_elems)}, gather buffer "
+                f"{padded * 8 / 2**30:.1f} GiB per rank"
+            )
+            return
         if not two_level_possible or self._exchange_mode == EXCHANGE_RING:
             self._exchange_name, self._exchange_reason = choose_exchange(
                 self._exchange_mode, nccl_on_every_rank, None, host_mpi_on_every_rank
@@ -1770,7 +1806,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
         if self._hierarchical_exchange_active:
             elems = max(int(self._hierarchical_max_tile_elems), 1)
             self._d_hierarchical_stage = cupy.zeros(elems, dtype=cupy.float64)
-            self._d_hierarchical_gather = [cupy.empty(elems, dtype=cupy.float64)]
+            gather_elems = elems * int(self._comm.Get_size()) if self._allgather_exchange_active else elems
+            self._d_hierarchical_gather = [cupy.empty(gather_elems, dtype=cupy.float64)]
         else:
             self._d_hierarchical_stage = None
             self._d_hierarchical_gather = None
@@ -4511,7 +4548,9 @@ class TileGPUResidentHamiltonian(LinearOperator):
             recorder.exchange_end,
             slot_events,
         )
-        if self._hierarchical_exchange_active:
+        if self._allgather_exchange_active:
+            total_bytes = self._exchange_allgather(d_send_view, d_out, recorder)
+        elif self._hierarchical_exchange_active:
             total_bytes = self._exchange_two_level(
                 executor, d_send_view, d_out, recorder
             )
@@ -4543,6 +4582,62 @@ class TileGPUResidentHamiltonian(LinearOperator):
         )
         timing["hierarchical_path"] = bool(self._hierarchical_exchange_active)
         timing["ringshift_path"] = not self._hierarchical_exchange_active
+
+    def _exchange_allgather(self, d_send_view, d_out, recorder) -> int:
+        """FQ_EXCHANGE=allgather: one allgather of the (padded) tiles, then every needed source."""
+
+        import cupy  # noqa: PLC0415
+
+        timing = recorder.timing
+        timing["exchange_alpha"] = 0.0
+        timing["exchange_beta"] = 0.0
+        started = time.perf_counter()
+        size = int(self._comm.Get_size())
+        elems = max(int(self._hierarchical_max_tile_elems), 1)
+        gather = self._d_hierarchical_gather[0]
+        own = int(d_send_view.size)
+        # The gather buffer is overwritten: wait for the previous matvec's kernels that read it.
+        with self._compute_stream:
+            idle = cupy.cuda.Event()
+            idle.record()
+        self._copy_stream.wait_event(idle)
+        if own == elems:
+            send = d_send_view
+        else:
+            send = self._d_hierarchical_stage
+            with self._copy_stream:
+                send[:own] = d_send_view
+        start = recorder.exchange_begin()
+        _collective.allgather_device(
+            send, gather, elems, self._comm, stream=self._copy_stream
+        )
+        gathered = recorder.exchange_end(start)
+        self._compute_stream.wait_event(gathered)
+        logical_bytes = 0
+        for src_rank in sorted(self._sources_2d):
+            if src_rank == self._rank:
+                continue
+            a0p, a1p, b0p, b1p, ca, cb = self._rank_tiles[src_rank]
+            count = (a1p - a0p) * (b1p - b0p)
+            tile = gather[src_rank * elems : src_rank * elems + count]
+            self._run_source(
+                src_rank,
+                tile.reshape(b1p - b0p, a1p - a0p),
+                d_out,
+                a1p - a0p,
+                b1p - b0p,
+                int(ca == self._coord_alpha),
+                int(cb == self._coord_beta),
+                0,
+                label=f"allgather[src={src_rank}]",
+            )
+            logical_bytes += count * 8
+        timing["exchange_hierarchical"] = time.perf_counter() - started
+        timing["exchange_mixed"] = timing["exchange_hierarchical"]
+        timing["hierarchical_network_bytes"] = int((size - 1) * elems * 8)
+        timing["hierarchical_direct_remote_bytes"] = int(logical_bytes)
+        recorder.checkpoint("allgather", d_out)
+        return int(logical_bytes)
 
     def _exchange_two_level(self, executor, d_send_view, d_out, recorder) -> int:
 
