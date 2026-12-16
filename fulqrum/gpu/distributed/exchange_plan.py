@@ -85,8 +85,15 @@ def window_steps(hops, double_buffer):
 EXCHANGE_AUTO = "auto"
 EXCHANGE_RING = "ring"
 EXCHANGE_TWO_LEVEL = "two_level"
-EXCHANGE_ALLGATHER = "allgather"
-EXCHANGE_MODES = (EXCHANGE_AUTO, EXCHANGE_RING, EXCHANGE_TWO_LEVEL, EXCHANGE_ALLGATHER)
+EXCHANGE_WIDE = "wide"
+EXCHANGE_NODE_WIDE = "node_wide"
+EXCHANGE_MODES = (
+    EXCHANGE_AUTO,
+    EXCHANGE_RING,
+    EXCHANGE_TWO_LEVEL,
+    EXCHANGE_WIDE,
+    EXCHANGE_NODE_WIDE,
+)
 
 
 def exchange_mode(environ):
@@ -118,10 +125,14 @@ def choose_exchange(mode, nccl_on_every_rank, domains, host_mpi_on_every_rank=Fa
 
     if mode == EXCHANGE_RING:
         return EXCHANGE_RING, "FQ_EXCHANGE=ring"
-    if mode == EXCHANGE_ALLGATHER:
+    if mode == EXCHANGE_WIDE:
         if not nccl_on_every_rank:
-            raise ValueError("FQ_EXCHANGE=allgather cannot run: it needs the NCCL/RCCL backend on every rank")
-        return EXCHANGE_ALLGATHER, "FQ_EXCHANGE=allgather"
+            raise ValueError("FQ_EXCHANGE=wide cannot run: it needs the NCCL/RCCL backend on every rank")
+        return EXCHANGE_WIDE, "FQ_EXCHANGE=wide"
+    if mode == EXCHANGE_NODE_WIDE:
+        if not nccl_on_every_rank:
+            raise ValueError("FQ_EXCHANGE=node_wide cannot run: it needs the NCCL/RCCL backend on every rank")
+        return EXCHANGE_NODE_WIDE, "FQ_EXCHANGE=node_wide"
     obstacle = two_level_obstacle(
         nccl_on_every_rank, domains, host_mpi_on_every_rank, mode == EXCHANGE_TWO_LEVEL
     )
@@ -428,3 +439,235 @@ def _two_level_remote_bytes(plan, domains, sources, round_args, tile_elems) -> t
         if step["recv_source"] >= 0
     )
     return direct, two_level
+
+
+def wide_width(tile_bytes: int, free_bytes: int, peers: int, fraction: float, cap: int) -> int:
+    """Largest wave width B whose B landing tiles fit in `fraction` of `free_bytes`.
+
+    Returns 0 when not even one tile fits. B never exceeds `peers` or `cap`.
+    """
+
+    if tile_bytes <= 0:
+        return min(peers, cap)
+    return int(max(0, min(peers, cap, int(fraction * free_bytes) // tile_bytes)))
+
+
+def wide_shift_items(rank: int, size: int, domains=None) -> tuple:
+    """Return ([(dst, src), ...], on_node_count) for the schedule items of `rank`.
+
+    Without `domains` the items are the plain shifts k = 1..size-1 (send to rank+k,
+    receive from rank-k). With equal-sized `domains` (tuples of world ranks, one per
+    node) the items are node-aware: first the on-node shifts j (send to local index
+    i+j, receive from i-j), then the cross-node items (node shift m, local offset j).
+    Item t has the same meaning on every rank, so a send and its matching receive always
+    carry the same item index, and an on-node item never touches another node.
+    """
+
+    plain = [((rank + k) % size, (rank - k) % size) for k in range(1, size)]
+    if domains is None or len(domains) < 2:
+        return plain, 0
+    nodes = [tuple(int(r) for r in domain) for domain in domains]
+    node_size = len(nodes[0])
+    if any(len(node) != node_size for node in nodes) or sum(map(len, nodes)) != size:
+        return plain, 0
+    node_of = {r: a for a, node in enumerate(nodes) for r in node}
+    local_of = {r: i for node in nodes for i, r in enumerate(node)}
+    a, i = node_of[rank], local_of[rank]
+    count = len(nodes)
+    items = []
+    for j in range(1, node_size):
+        items.append(
+            (nodes[a][(i + j) % node_size], nodes[a][(i - j) % node_size])
+        )
+    for m in range(1, count):
+        for j in range(node_size):
+            items.append(
+                (
+                    nodes[(a + m) % count][(i + j) % node_size],
+                    nodes[(a - m) % count][(i - j) % node_size],
+                )
+            )
+    return items, node_size - 1
+
+
+def wide_waves(
+    rank: int,
+    size: int,
+    sources_by_rank,
+    tile_elems,
+    width: int,
+    domains=None,
+    on_node_only: bool = False,
+) -> list:
+    """Schedule waves of at most `width` peers.
+
+    Each schedule item (see `wide_shift_items`) pairs a send to one peer with a receive
+    from another; either side is dropped when that peer does not need this rank's tile /
+    this rank does not need its tile. With `domains`, no wave mixes on-node and
+    cross-node items, so a wave never runs at the slow cross-node rate for on-node data.
+    Every rank derives the same pairing from `sources_by_rank`, so sends match receives.
+    With `on_node_only`, the cross-node items are left out (the node-wide exchange
+    handles them); this needs `domains` that `wide_shift_items` accepts.
+    """
+
+    if width < 1:
+        raise ValueError("wave width must be at least 1")
+    sources = [frozenset(int(s) for s in srcs) for srcs in sources_by_rank]
+    waves = []
+    items, local_items = wide_shift_items(rank, size, domains)
+    # Chunks never straddle the boundary between on-node and cross-node items.
+    if on_node_only and not local_items:
+        raise ValueError("on_node_only needs equal-size node domains")
+    spans = (
+        [(0, local_items)]
+        if on_node_only
+        else (
+            [(0, local_items), (local_items, len(items))]
+            if local_items
+            else [(0, len(items))]
+        )
+    )
+    # Waves are chunks of the item range, not of the filtered list, so a send and its
+    # matching receive sit in the same wave on both ranks (no cross-wave deadlock).
+    chunks = [
+        (first, min(first + width, stop))
+        for start, stop in spans
+        for first in range(start, stop, width)
+    ]
+    for first, last in chunks:
+        dsts, srcs, recv_counts, recv_displs, sources_here = [], [], [], [], []
+        slot = 0
+        for dst, src in items[first:last]:
+            dst = dst if rank in sources[dst] else -1
+            src = src if src in sources[rank] else -1
+            if dst >= 0:
+                dsts.append(dst)
+            if src >= 0:
+                srcs.append(src)
+                recv_counts.append(int(tile_elems[src]))
+                recv_displs.append(slot * int(max(tile_elems)))
+                sources_here.append((src, slot, int(tile_elems[src])))
+                slot += 1
+        if not dsts and not srcs:
+            continue
+        waves.append(
+            {
+                "dst_ranks": np.asarray(dsts, dtype=np.int32),
+                "send_counts": np.full(len(dsts), int(tile_elems[rank]), dtype=np.int64),
+                "send_displs": np.zeros(len(dsts), dtype=np.int64),
+                "src_ranks": np.asarray(srcs, dtype=np.int32),
+                "recv_counts": np.asarray(recv_counts, dtype=np.int64),
+                "recv_displs": np.asarray(recv_displs, dtype=np.int64),
+                "sources": tuple(sources_here),
+            }
+        )
+    return waves
+
+
+def equal_node_domains(domains, size: int):
+    """Return the domains as tuples when they are 2+ equal-size nodes of 2+ ranks, else None."""
+
+    if domains is None or len(domains) < 2:
+        return None
+    nodes = [tuple(int(r) for r in domain) for domain in domains]
+    node_size = len(nodes[0])
+    if node_size < 2 or any(len(n) != node_size for n in nodes):
+        return None
+    if sorted(r for n in nodes for r in n) != list(range(size)):
+        return None
+    return nodes
+
+
+def node_wide_rounds(rank: int, domains, sources_by_rank, tile_elems, max_elems=None) -> list:
+    """Cross-node rounds of the node-wide exchange for `rank`; one entry per node shift m.
+
+    Round m: local index i of node a sends its own tile to local index i of node a+m and
+    receives the tile of local index i of node a-m into slot i, so every NIC of the node
+    moves one tile. A node allgather then gives every rank of node a all the slots, and
+    the ranks consume the ones they need. A transfer or the allgather is dropped when no
+    rank on the receiving node (or on this node) needs it; the decisions depend only on
+    `sources_by_rank`, so all ranks of a node agree on the allgather and every send
+    has a matching receive. Slots are `max_elems` apart (default: the largest tile).
+
+    Each entry has `dst_ranks`, `send_counts`, `send_displs`, `src_ranks`, `recv_counts`,
+    `recv_displs`, `allgather`, `own_slot` and `sources` as (src, slot, count) tuples.
+    """
+
+    size = len(tile_elems)
+    nodes = equal_node_domains(domains, size)
+    if nodes is None:
+        raise ValueError("node_wide needs 2+ equal-size nodes of 2+ ranks")
+    sources = [frozenset(int(s) for s in srcs) for srcs in sources_by_rank]
+    elems = int(max(tile_elems) if max_elems is None else max_elems)
+    node_of = {r: a for a, node in enumerate(nodes) for r in node}
+    local_of = {r: i for node in nodes for i, r in enumerate(node)}
+    a, i = node_of[rank], local_of[rank]
+    count = len(nodes)
+    rounds = []
+    for m in range(1, count):
+        dst_node, src_node = nodes[(a + m) % count], nodes[(a - m) % count]
+        dst, src = dst_node[i], src_node[i]
+        send = any(rank in sources[r] for r in dst_node)
+        recv = any(src in sources[r] for r in nodes[a])
+        node_needs = [any(s in sources[r] for r in nodes[a]) for s in src_node]
+        mine = [
+            (int(s), j, int(tile_elems[s]))
+            for j, s in enumerate(src_node)
+            if s in sources[rank]
+        ]
+        if not (send or recv or any(node_needs)):
+            continue
+        rounds.append(
+            {
+                "dst_ranks": np.asarray([dst] if send else [], dtype=np.int32),
+                "send_counts": np.full(1 if send else 0, int(tile_elems[rank]), dtype=np.int64),
+                "send_displs": np.zeros(1 if send else 0, dtype=np.int64),
+                "src_ranks": np.asarray([src] if recv else [], dtype=np.int32),
+                "recv_counts": np.full(1 if recv else 0, int(tile_elems[src]), dtype=np.int64),
+                "recv_displs": np.full(1 if recv else 0, i * elems, dtype=np.int64),
+                "allgather": bool(any(node_needs)),
+                "own_slot": i,
+                "sources": tuple(mine),
+            }
+        )
+    return rounds
+
+
+def node_wave(rank: int, domains, sources_by_rank, tile_elems, max_elems=None) -> list:
+    """On-node item of the node-wide exchange as one allgather; a list of zero or one items.
+
+    Every rank copies its own tile into slot `own_slot` (its local index) of the buffer and
+    the node allgather fills the other slots. The item is dropped when no rank of the node
+    needs another rank's tile; the decision depends only on `sources_by_rank`, so all ranks
+    of a node agree. `sources` are (src, local index, count) for the tiles this rank uses.
+    The item has no transfers (`dst_ranks` and `src_ranks` are empty) and `copy_local` set.
+    """
+
+    size = len(tile_elems)
+    nodes = equal_node_domains(domains, size)
+    if nodes is None:
+        raise ValueError("node_wave needs 2+ equal-size nodes of 2+ ranks")
+    sources = [frozenset(int(s) for s in srcs) for srcs in sources_by_rank]
+    node = next(n for n in nodes if rank in n)
+    needed = any(s in sources[r] for s in node for r in node if r != s)
+    if not needed:
+        return []
+    mine = [
+        (int(s), j, int(tile_elems[s]))
+        for j, s in enumerate(node)
+        if s != rank and s in sources[rank]
+    ]
+    return [
+        {
+            "dst_ranks": np.asarray([], dtype=np.int32),
+            "send_counts": np.zeros(0, dtype=np.int64),
+            "send_displs": np.zeros(0, dtype=np.int64),
+            "src_ranks": np.asarray([], dtype=np.int32),
+            "recv_counts": np.zeros(0, dtype=np.int64),
+            "recv_displs": np.zeros(0, dtype=np.int64),
+            "allgather": True,
+            "copy_local": True,
+            "own_slot": node.index(rank),
+            "sources": tuple(mine),
+        }
+    ]

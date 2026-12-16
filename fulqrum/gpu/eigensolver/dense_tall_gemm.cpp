@@ -264,3 +264,67 @@ extern "C" int fq_primme_gemm_dhd_tall_f64(void* gpu_handle, const char* transa,
 
     return 0;
 }
+
+namespace
+{
+
+__host__ __device__ inline unsigned long long splitmix64(unsigned long long z)
+{
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// Counter-based generator: element i depends only on (seed, i), so the fill is
+// independent of grid shape. Uniform on (-1, 1), like LAPACK larnv idist=2.
+__global__ __launch_bounds__(256) void larnv_uniform_kernel(double* x, long long n,
+                                                             unsigned long long seed)
+{
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for(long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+    {
+        unsigned long long h = splitmix64(seed ^ splitmix64((unsigned long long)i));
+        x[i] = 2.0 * (double)(h >> 11) * (1.0 / 9007199254740992.0) - 1.0;
+    }
+}
+
+} // namespace
+
+// Called from Num_larnv_Sprimme (patches/primme/fq_gpu_larnv.patch). x is a device
+// pointer; iseed is the 4-element host LAPACK seed, advanced in place so a later call
+// (or the host fallback) gets a different, valid seed. Returns 0 on success, > 0 if not
+// handled (caller falls through to the host path), < 0 on a HIP error.
+extern "C" int fq_primme_larnv_f64(void* gpu_handle, double* x, long long n, long long* iseed)
+{
+    if(!x || !iseed || n <= 0)
+        return 1;
+
+    unsigned long long seed = 0x1234567ULL;
+    for(int i = 0; i < 4; i++)
+        seed = splitmix64(seed ^ (unsigned long long)iseed[i]);
+
+    unsigned long long next = splitmix64(seed);
+    for(int i = 0; i < 3; i++)
+        iseed[i] = (long long)((next >> (12 * i)) & 4095ULL);
+    iseed[3] = (long long)(((next >> 36) & 4095ULL) | 1ULL); // LAPACK needs odd iseed[3]
+
+    hipStream_t stream = 0;
+    if(gpu_handle)
+    {
+        hipblasHandle_t handle = reinterpret_cast<hipblasHandle_t>(gpu_handle);
+        if(failed(hipblasGetStream(handle, &stream), "hipblasGetStream", __FILE__, __LINE__))
+            return -1;
+    }
+
+    int device = 0;
+    (void)hipGetDevice(&device);
+    int cus = cus_for_device(device);
+    int block = 256;
+    long long groups = (n + block - 1) / block;
+    int grid = (int)std::min<long long>(8LL * cus, std::max<long long>(1, groups));
+    larnv_uniform_kernel<<<grid, block, 0, stream>>>(x, n, seed);
+    if(failed(hipGetLastError(), "larnv_uniform_kernel launch", __FILE__, __LINE__))
+        return -1;
+    return 0;
+}

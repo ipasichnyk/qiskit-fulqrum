@@ -60,11 +60,12 @@ Two environment variables, both off by default, can shorten the matvec on a
 | Variable | Values | Effect |
 | --- | --- | --- |
 | `FQ_GRID_ORDER` | `dealt` or `dealt:K` (for example `dealt:2048`) | Deals the half strings to the grid parts by estimated work, in runs of `K` consecutive strings, so every rank gets a similar load. Energies are unchanged. Very short runs lose kernel efficiency and very long ones balance poorly; try a few `K` between 1024 and 8192. |
-| `FQ_EXCHANGE` | `allgather` | Exchanges all tiles with one RCCL/NCCL allgather instead of the ring. Needs the `rccl` or `nccl` backend and memory for one tile per rank. |
+| `FQ_EXCHANGE` | `auto` (default), `wide`, `node_wide` | `wide` receives from up to B peers at once in grouped RCCL/NCCL waves: B tiles of HBM for about B times the one-link ring bandwidth. `node_wide` is for multi-node runs with equal-size nodes: GPU i of a node pulls tile i of each remote node over the network and the node then shares the tiles with an allgather, so each GPU moves one tile per remote node over the network instead of one per remote GPU (`wide` sends every tile to every GPU, so its network traffic grows with the node count). It needs one landing tile per GPU of a node, and a second set, which lets the next transfer overlap compute, when that also fits. `auto` uses `node_wide` when it can run, else `wide` when at least two tiles fit. |
+| `FQ_EXCHANGE_WIDTH` | integer B | Peers per wave for `wide`; `0` (default) picks the largest B up to 8 whose tiles fit in half of the free HBM. |
 | `FQ_GRID_ORDER_COEFFS` | `c_a_d,c_b_d,c_ss` | Work-model coefficients for `dealt`. The built-in values were calibrated on one system; override them for a very different one. |
 
 ```bash
-export FQ_GRID_ORDER=dealt:2048 FQ_EXCHANGE=allgather
+export FQ_GRID_ORDER=dealt:2048 FQ_EXCHANGE=wide FQ_EXCHANGE_WIDTH=8
 ```
 
 With `FQ_GRID_ORDER`, the order of the vector entries differs from the sorted

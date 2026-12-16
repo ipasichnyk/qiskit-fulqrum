@@ -1,0 +1,33 @@
+diff --git a/src/linalg/cublas_wrapper.c b/src/linalg/cublas_wrapper.c
+--- a/src/linalg/cublas_wrapper.c
++++ b/src/linalg/cublas_wrapper.c
+@@ -710,6 +710,29 @@
+    /* Zero dimension matrix may cause problems */
+    if (length == 0) return 0;
+ 
++#if defined(USE_DOUBLE_CUBLAS)
++   /* Fulqrum: fill on the device instead of dlarnv on one host thread plus an H2D
++    * copy. The weak symbol only resolves in Fulqrum's HIP build (libdense_gemm.so). */
++   if (idist == 2) {
++      extern int fq_primme_larnv_f64(void *gpu_handle, double *x, long long n,
++            long long *iseed) __attribute__((weak));
++      if (fq_primme_larnv_f64) {
++         GPUBLAS_SYMBOL(Handle_t) gpu_handle = *(GPUBLAS_SYMBOL(Handle_t) *)ctx.queue;
++         long long fq_seed[4] = {(long long)iseed[0], (long long)iseed[1],
++               (long long)iseed[2], (long long)iseed[3]};
++         int fq_rc = fq_primme_larnv_f64((void *)gpu_handle, (double *)x,
++               (long long)length, fq_seed);
++         if (fq_rc == 0) {
++            int fq_i;
++            for (fq_i = 0; fq_i < 4; fq_i++) iseed[fq_i] = (PRIMME_INT)fq_seed[fq_i];
++            return 0;
++         }
++         /* fq_rc < 0: hard error. fq_rc > 0: not handled, use the host path. */
++         CHKERR(fq_rc < 0 ? fq_rc : 0);
++      }
++   }
++#endif
++
+    HSCALAR *x_host;
+    CHKERR(Num_malloc_SHprimme(length, &x_host, ctx));
+    CHKERR(Num_larnv_SHprimme(idist, iseed, length, x_host, ctx));

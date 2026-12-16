@@ -57,14 +57,20 @@ from .rank_agreement import (
 )
 from .string_order import coefficients, dealt_arrays, parse_order
 from .exchange_plan import (
-    EXCHANGE_ALLGATHER,
     EXCHANGE_RING,
     EXCHANGE_TWO_LEVEL,
+    EXCHANGE_NODE_WIDE,
+    EXCHANGE_WIDE,
     _hierarchical_exchange_plan,
     _mixed_window_schedule,
     _two_level_local_ring_args,
     _two_level_remote_bytes,
     _two_level_round_args,
+    equal_node_domains,
+    node_wave,
+    node_wide_rounds,
+    wide_waves,
+    wide_width,
     check_pairing,
     check_same_settings,
     choose_exchange,
@@ -691,7 +697,14 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._exchange_reason = ""
         self._exchange_digest = ""
         self._hierarchical_exchange_active = False
-        self._allgather_exchange_active = False
+        self._wide_exchange_active = False
+        self._wide_width = 0
+        self._wide_waves = []
+        self._node_wide_active = False
+        self._node_wide_rounds = []
+        self._node_wide_comm = None
+        self._node_wide_buffers = 1
+        self._node_wide_size = 0
         self._hierarchical_lean_ring_active = False
         self._matvec_alias_xy_enabled = True
         self._autotune = self._resolve_settings()
@@ -1559,6 +1572,14 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._hierarchical_local_ring_args = ()
         self._hierarchical_plan = None
         self._hierarchical_domains = ()
+        self._wide_exchange_active = False
+        self._wide_width = 0
+        self._wide_waves = []
+        self._node_wide_active = False
+        self._node_wide_rounds = []
+        self._node_wide_comm = None
+        self._node_wide_buffers = 1
+        self._node_wide_size = 0
         self._hierarchical_max_tile_elems = 0
         self._hierarchical_direct_remote_bytes = 0
         self._hierarchical_network_bytes = 0
@@ -1587,24 +1608,14 @@ class TileGPUResidentHamiltonian(LinearOperator):
         two_level_possible = nccl_on_every_rank or (
             host_mpi_on_every_rank and self._exchange_mode == EXCHANGE_TWO_LEVEL
         )
-        if self._exchange_mode == EXCHANGE_ALLGATHER:
-            # One allgather over the world communicator; reuses the "non-ring" flag so the ring pools and
-            # pinned staging are not allocated. Tiles are padded to the largest tile (equal for dealt order).
-            self._exchange_name, self._exchange_reason = choose_exchange(
-                self._exchange_mode, nccl_on_every_rank, None, host_mpi_on_every_rank
-            )
-            tile_elems = [
-                int((a1 - a0) * (b1 - b0))
-                for a0, a1, b0, b1, _ca, _cb in self._rank_tiles
-            ]
-            self._hierarchical_max_tile_elems = max(tile_elems, default=0)
-            self._allgather_exchange_active = True
-            self._hierarchical_exchange_active = True
-            padded = self._hierarchical_max_tile_elems * len(tile_elems)
-            self._exchange_reason += (
-                f"; tile elements {min(tile_elems)}..{max(tile_elems)}, gather buffer "
-                f"{padded * 8 / 2**30:.1f} GiB per rank"
-            )
+        if (
+            self._exchange_mode in (EXCHANGE_WIDE, EXCHANGE_NODE_WIDE)
+            or (self._exchange_mode == "auto" and nccl_on_every_rank)
+        ) and self._setup_wide_exchange(
+            nccl_on_every_rank,
+            host_mpi_on_every_rank,
+            required=self._exchange_mode in (EXCHANGE_WIDE, EXCHANGE_NODE_WIDE),
+        ):
             return
         if not two_level_possible or self._exchange_mode == EXCHANGE_RING:
             self._exchange_name, self._exchange_reason = choose_exchange(
@@ -1648,6 +1659,131 @@ class TileGPUResidentHamiltonian(LinearOperator):
             f"{len(round_args)} rounds, remote bytes reduced "
             f"{direct_global / hierarchical_global if hierarchical_global > 0 else float('inf'):.2f}x"
         )
+
+    def _setup_wide_exchange(
+        self, nccl_on_every_rank, host_mpi_on_every_rank, required: bool
+    ) -> bool:
+        """Plan the width-B exchange; return False to fall back (auto only)."""
+
+        import cupy  # noqa: PLC0415
+
+        name, reason = choose_exchange(
+            (
+                EXCHANGE_NODE_WIDE
+                if self._exchange_mode == EXCHANGE_NODE_WIDE
+                else EXCHANGE_WIDE
+            ),
+            nccl_on_every_rank,
+            None,
+            host_mpi_on_every_rank,
+        )
+        tile_elems = [
+            int((a1 - a0) * (b1 - b0)) for a0, a1, b0, b1, _ca, _cb in self._rank_tiles
+        ]
+        max_elems = max(tile_elems, default=0)
+        sources_by_rank = self._comm.allgather(tuple(sorted(self._sources_2d)))
+        peers = max(
+            (len(set(srcs) - {r}) for r, srcs in enumerate(sources_by_rank)), default=0
+        )
+        free = min(self._comm.allgather(int(cupy.cuda.runtime.memGetInfo()[0])))
+        requested = int(self._config.value("FQ_EXCHANGE_WIDTH"))
+        if requested > 0:
+            width = min(requested, peers)
+        else:
+            width = wide_width(max_elems * 8, free, peers, 0.5, 8)
+        width = max(1, width) if peers == 0 else width
+        widths = self._comm.allgather(int(width))
+        width = min(widths)
+        if width < 1 or (width < 2 and not required):
+            if required:
+                raise ValueError(
+                    "FQ_EXCHANGE=wide cannot run: not even one tile of "
+                    f"{max_elems * 8 / 2**30:.1f} GiB fits in the free HBM"
+                )
+            return False
+        self._exchange_name, self._exchange_reason = name, reason
+        self._hierarchical_max_tile_elems = max_elems
+        self._wide_width = int(width)
+        # Node-aware ordering: on-node waves first, then cross-node waves, never mixed.
+        node_comm, _node_members, domains = self._exchange_domains()
+        if self._exchange_mode != EXCHANGE_WIDE and self._setup_node_wide(
+            node_comm, domains, sources_by_rank, tile_elems, max_elems, free
+        ):
+            return True
+        if self._exchange_mode == EXCHANGE_NODE_WIDE:
+            raise ValueError(
+                "FQ_EXCHANGE=node_wide cannot run: it needs two or more equal-size "
+                "nodes of two or more ranks, with one landing tile per node rank "
+                "in half of the free HBM"
+            )
+        self._wide_waves = wide_waves(
+            self._rank,
+            len(tile_elems),
+            sources_by_rank,
+            tile_elems,
+            width,
+            domains=domains,
+        )
+        node_aware = len(domains) > 1 and len({len(d) for d in domains}) == 1
+        self._wide_exchange_active = True
+        self._hierarchical_exchange_active = True
+        self._exchange_reason += (
+            f"; width {width} of {peers} peers, "
+            f"{'node-aware' if node_aware else 'shift'} wave order, tile elements "
+            f"{min(tile_elems)}..{max_elems}, gather buffer "
+            f"{width * max_elems * 8 / 2**30:.1f} GiB per rank"
+        )
+        self._construction_timing["wide_width"] = int(width)
+        return True
+
+    def _setup_node_wide(
+        self, node_comm, domains, sources_by_rank, tile_elems, max_elems, free
+    ) -> bool:
+        """Plan the node-wide exchange; return False when it cannot run (all ranks agree)."""
+
+        nodes = equal_node_domains(domains, len(tile_elems))
+        if nodes is None:
+            return False
+        node_size = len(nodes[0])
+        # A single node stays on `wide`: its one grouped wave already takes as long as an
+        # allgather (about 140 ms on 8 ranks) and the allgather needs a larger buffer.
+        tile_bytes = max_elems * 8
+        if wide_width(tile_bytes, free, node_size, 0.5, node_size) < node_size:
+            return False
+        two_sets = wide_width(tile_bytes, free, 2 * node_size, 0.5, 2 * node_size)
+        self._node_wide_buffers = 2 if two_sets >= 2 * node_size else 1
+        self._node_wide_comm = node_comm
+        self._node_wide_size = node_size
+        self._backend.prepare([node_comm])
+        self._node_wide_rounds = node_wide_rounds(
+            self._rank, nodes, sources_by_rank, tile_elems, max_elems
+        )
+        self._wide_waves = node_wave(
+            self._rank, nodes, sources_by_rank, tile_elems, max_elems
+        )
+        self._node_wide_active = True
+        self._wide_exchange_active = True
+        self._hierarchical_exchange_active = True
+        self._exchange_name = EXCHANGE_NODE_WIDE
+        self._exchange_reason = (
+            "FQ_EXCHANGE=node_wide"
+            if self._exchange_mode == EXCHANGE_NODE_WIDE
+            else "FQ_EXCHANGE=auto: node_wide"
+        )
+        network_tiles = sum(1 for r in self._node_wide_rounds if len(r["src_ranks"]))
+        direct_tiles = sum(
+            1
+            for src in sources_by_rank[self._rank]
+            if src != self._rank and src not in nodes[[self._rank in n for n in nodes].index(True)]
+        )
+        self._exchange_reason += (
+            f"; {len(nodes)} nodes of {node_size}, {self._node_wide_buffers} slot set(s) "
+            f"of {node_size} tiles, tile elements {min(tile_elems)}..{max_elems}, "
+            f"gather buffer {self._node_wide_buffers * node_size * max_elems * 8 / 2**30:.1f} GiB "
+            f"per rank, network tiles per rank {network_tiles} (wide: {direct_tiles})"
+        )
+        self._construction_timing["node_wide_buffers"] = self._node_wide_buffers
+        return True
 
     def _exchange_domains(self) -> tuple:
 
@@ -1809,9 +1945,21 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._allocate_exchange_pool()
         if self._hierarchical_exchange_active:
             elems = max(int(self._hierarchical_max_tile_elems), 1)
-            self._d_hierarchical_stage = cupy.zeros(elems, dtype=cupy.float64)
-            gather_elems = elems * int(self._comm.Get_size()) if self._allgather_exchange_active else elems
-            self._d_hierarchical_gather = [cupy.empty(gather_elems, dtype=cupy.float64)]
+            if self._wide_exchange_active:
+                if self._node_wide_active:
+                    gather_elems = elems * int(self._node_wide_size)
+                else:
+                    gather_elems = elems * max(int(self._wide_width), 1)
+                self._d_hierarchical_stage = None
+            else:
+                self._d_hierarchical_stage = cupy.zeros(elems, dtype=cupy.float64)
+                gather_elems = elems
+            self._d_hierarchical_gather = [
+                cupy.empty(gather_elems, dtype=cupy.float64)
+                for _ in range(
+                    self._node_wide_buffers if self._node_wide_active else 1
+                )
+            ]
         else:
             self._d_hierarchical_stage = None
             self._d_hierarchical_gather = None
@@ -4561,9 +4709,10 @@ class TileGPUResidentHamiltonian(LinearOperator):
             recorder.exchange_begin,
             recorder.exchange_end,
             slot_events,
+            mark=recorder.exchange_mark,
         )
-        if self._allgather_exchange_active:
-            total_bytes = self._exchange_allgather(d_send_view, d_out, recorder)
+        if self._wide_exchange_active:
+            total_bytes = self._exchange_wide(executor, d_send_view, d_out, recorder)
         elif self._hierarchical_exchange_active:
             total_bytes = self._exchange_two_level(
                 executor, d_send_view, d_out, recorder
@@ -4597,60 +4746,66 @@ class TileGPUResidentHamiltonian(LinearOperator):
         timing["hierarchical_path"] = bool(self._hierarchical_exchange_active)
         timing["ringshift_path"] = not self._hierarchical_exchange_active
 
-    def _exchange_allgather(self, d_send_view, d_out, recorder) -> int:
-        """FQ_EXCHANGE=allgather: one allgather of the (padded) tiles, then every needed source."""
+    def _exchange_wide(self, executor, d_send_view, d_out, recorder) -> int:
+        """FQ_EXCHANGE=wide: grouped send/receive waves of up to B peers, each consumed before the next."""
 
         import cupy  # noqa: PLC0415
 
         timing = recorder.timing
         timing["exchange_alpha"] = 0.0
         timing["exchange_beta"] = 0.0
+        timing["exchange_mixed"] = 0.0
         started = time.perf_counter()
-        size = int(self._comm.Get_size())
         elems = max(int(self._hierarchical_max_tile_elems), 1)
-        gather = self._d_hierarchical_gather[0]
-        own = int(d_send_view.size)
-        # The gather buffer is overwritten: wait for the previous matvec's kernels that read it.
+        # The landing slots are overwritten: wait for the previous matvec's kernels that read them.
         with self._compute_stream:
             idle = cupy.cuda.Event()
             idle.record()
         self._copy_stream.wait_event(idle)
-        if own == elems:
-            send = d_send_view
-        else:
-            send = self._d_hierarchical_stage
-            with self._copy_stream:
-                send[:own] = d_send_view
-        start = recorder.exchange_begin()
-        _collective.allgather_device(
-            send, gather, elems, self._comm, stream=self._copy_stream
-        )
-        gathered = recorder.exchange_end(start)
-        self._compute_stream.wait_event(gathered)
-        logical_bytes = 0
-        for src_rank in sorted(self._sources_2d):
-            if src_rank == self._rank:
-                continue
+
+        def launch_wide_source(src_rank: int, source_buffer, source_label: str):
+
             a0p, a1p, b0p, b1p, ca, cb = self._rank_tiles[src_rank]
-            count = (a1p - a0p) * (b1p - b0p)
-            tile = gather[src_rank * elems : src_rank * elems + count]
-            self._run_source(
+            return self._run_source(
                 src_rank,
-                tile.reshape(b1p - b0p, a1p - a0p),
+                source_buffer.reshape(b1p - b0p, a1p - a0p),
                 d_out,
                 a1p - a0p,
                 b1p - b0p,
                 int(ca == self._coord_alpha),
                 int(cb == self._coord_beta),
                 0,
-                label=f"allgather[src={src_rank}]",
+                label=source_label,
             )
-            logical_bytes += count * 8
+
+        if self._node_wide_active:
+            logical_bytes = executor.run_node_wide(
+                d_send_view,
+                self._d_hierarchical_gather,
+                elems,
+                self._node_wide_comm,
+                self._node_wide_rounds,
+                self._wide_waves,
+                launch_wide_source,
+                recorder.gather_pairs,
+                fetch_pairs=recorder.fetch_pairs,
+                allgather_pairs=recorder.allgather_pairs,
+                item_log=recorder.node_wide_items,
+            )
+        else:
+            logical_bytes = executor.run_wide(
+                d_send_view,
+                self._d_hierarchical_gather[0],
+                elems,
+                self._wide_waves,
+                launch_wide_source,
+                recorder.gather_pairs,
+            )
         timing["exchange_hierarchical"] = time.perf_counter() - started
         timing["exchange_mixed"] = timing["exchange_hierarchical"]
-        timing["hierarchical_network_bytes"] = int((size - 1) * elems * 8)
+        timing["hierarchical_network_bytes"] = int(logical_bytes)
         timing["hierarchical_direct_remote_bytes"] = int(logical_bytes)
-        recorder.checkpoint("allgather", d_out)
+        recorder.checkpoint("wide", d_out)
         return int(logical_bytes)
 
     def _exchange_two_level(self, executor, d_send_view, d_out, recorder) -> int:

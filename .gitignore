@@ -9,6 +9,8 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+/install/
+/install.log
 develop-eggs/
 dist/
 downloads/
@@ -180,3 +182,13 @@ fulqrum/gpu/rdm/*.cpp
 fulqrum/gpu/eigensolver/_primme_mpi.cpp
 fulqrum/gpu/cuda_build.json
 fulqrum/gpu/distributed/kernel_resources.json
+examples/gpu/profile/*
+examples/gpu/profile-*/
+examples/gpu/.rocprofv3/*
+install-prof/*
+specs/*
+.rocprofv3/*
+tuning/geak/*/build/
+*-hip-amdgpu-amd-amdhsa-*.o
+fq_rccl_uid.*
+tuning/*

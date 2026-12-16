@@ -688,7 +688,10 @@ def _resolve_memory(
         )
     else:
         result.choices["exchange"] = Choice(
-            "auto", "rule", "two-level when it can run, else ring"
+            "auto",
+            "rule",
+            "node-wide when it can run, else wide when tiles fit, "
+            "else two-level when it can run, else ring",
         )
 
 

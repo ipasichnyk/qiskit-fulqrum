@@ -63,6 +63,8 @@ class MatvecRecorder:
         self.exchange_pairs: list = []
         self.fetch_pairs: list = []
         self.gather_pairs: list = []
+        self.allgather_pairs: list = []
+        self.node_wide_items: list = []
         self.arm_events = [] if settings.arm_timing else None
         self.parent_pairs: list = []
         self.source_records: list = []
@@ -71,6 +73,11 @@ class MatvecRecorder:
         self.per_source_values = None
 
     def exchange_begin(self):
+
+        return self.copy_stream.record() if self.settings.comm_timing else None
+
+    def exchange_mark(self):
+        """Copy-stream event for splitting an interval; not counted in the exchange total."""
 
         return self.copy_stream.record() if self.settings.comm_timing else None
 
@@ -243,11 +250,26 @@ class MatvecRecorder:
             timing["hierarchical_local_share_ms"] = gather_ms
             timing["hierarchical_local_ring_ms"] = gather_ms
             detail = f", remote_fetch={fetch_ms:.1f} ms, local_share={gather_ms:.1f} ms"
+        node_wide = bool(self.allgather_pairs)
+        allgather_ms = 0.0
+        if node_wide:
+            # Here fetch = network send/receive, allgather = node allgather,
+            # local_share = on-node waves.
+            fetch_ms = pairs_ms(self.fetch_pairs)
+            allgather_ms = pairs_ms(self.allgather_pairs)
+            timing["node_wide_network_ms"] = fetch_ms
+            timing["node_wide_allgather_ms"] = allgather_ms
+            timing["node_wide_wave_ms"] = gather_ms
+            detail = (
+                f", network={fetch_ms:.1f} ms, node_allgather={allgather_ms:.1f} ms, "
+                f"on_node_wave={gather_ms:.1f} ms"
+            )
         timing["overlap_factor"] = (
             (comm_ms + kernel_ms) / wall_ms if wall_ms > 0 else 0.0
         )
         local = np.array(
-            [comm_ms, kernel_ms, wall_ms, fetch_ms, gather_ms], dtype=np.float64
+            [comm_ms, kernel_ms, wall_ms, fetch_ms, gather_ms, allgather_ms],
+            dtype=np.float64,
         )
         maxima = np.empty_like(local)
         self.comm.Allreduce(local, maxima, op=MPI.MAX)
@@ -262,6 +284,13 @@ class MatvecRecorder:
             max_detail = (
                 f", remote_fetch={maxima[3]:.1f} ms, local_share={maxima[4]:.1f} ms"
             )
+        if node_wide:
+            max_detail = (
+                f", network={maxima[3]:.1f} ms, node_allgather={maxima[5]:.1f} ms, "
+                f"on_node_wave={maxima[4]:.1f} ms"
+            )
+        if self.rank == 0 and self.node_wide_items:
+            self._report_node_wide_items()
         if self.rank == 0:
             report(
                 f"Matvec timing: matvec={self.iteration}, rank=0, exchange={comm_ms:.1f} ms, "
@@ -271,6 +300,31 @@ class MatvecRecorder:
                 f"exchanges={len(self.exchange_pairs)}{detail}. Independent rank maxima: "
                 f"exchange={maxima[0]:.1f} ms, kernels={maxima[1]:.1f} ms, "
                 f"compute_region={maxima[2]:.1f} ms{max_detail}",
+                matvec=self.iteration,
+            )
+
+    def _report_node_wide_items(self) -> None:
+        import cupy  # noqa: PLC0415
+
+        def ms(a, b) -> float:
+            return float(cupy.cuda.get_elapsed_time(a, b))
+
+        origin = self.node_wide_items[0][1]
+        for k, (kind, start, mid, end, sources) in enumerate(self.node_wide_items, 1):
+            if kind == "round":
+                network, allgather, wave = ms(start, mid), ms(mid, end), 0.0
+            else:
+                network, allgather, wave = 0.0, 0.0, ms(start, end)
+            kernels = [self.kernel_events[s] for s in sources if s in self.kernel_events]
+            window = ""
+            if kernels:
+                first = min(ms(origin, ev[0]) for ev in kernels)
+                last = max(ms(origin, ev[1]) for ev in kernels)
+                window = f", kernels=+{first:.1f}..+{last:.1f} ms"
+            report(
+                f"Node-wide item: matvec={self.iteration}, item={k}, kind={kind}, "
+                f"start=+{ms(origin, start):.1f} ms, network={network:.1f} ms, "
+                f"allgather={allgather:.1f} ms, wave={wave:.1f} ms{window}",
                 matvec=self.iteration,
             )
 

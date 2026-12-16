@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import logging
 import threading
@@ -27,6 +28,7 @@ from ..distributed._collective import CCL_BACKENDS
 from ..distributed.rank_agreement import check_same_choice, run_on_every_rank
 
 logger = logging.getLogger(__name__)
+_MATVEC_MARKS: dict = {}
 __all__ = ["distributed_primme_eigsh", "is_primme_mpi_available"]
 
 
@@ -216,15 +218,48 @@ def distributed_primme_eigsh(
         use_gpu = choose_leg(H, gpu, backend)
         return backend, use_gpu, _local_callbacks(use_gpu, H, options, *inputs)
 
+    _t_setup = time.perf_counter()
     backend, use_gpu, callbacks = run_on_every_rank(H._comm, "eigensolver setup", setup)
+    if H._comm.Get_rank() == 0:
+        logger.info(
+            "PRIMME Python setup total: %.3f s",
+            time.perf_counter() - _t_setup,
+            extra={"gpu_rank": 0},
+        )
     check_same_choice(
         H._comm, use_gpu, "GPU leg" if use_gpu else "host leg", "eigensolver leg"
     )
     callbacks = _finish_callbacks(use_gpu, H, callbacks)
     started = time.perf_counter()
+    _started_wall = time.time()
+    _MATVEC_MARKS.clear()
+    callbacks_monitor_wrap = options.monitor
+    if callbacks_monitor_wrap:
+        def _marked(*a, **k):
+            _MATVEC_MARKS.setdefault("monitor", []).append(time.perf_counter())
+            return callbacks_monitor_wrap(*a, **k)
+
+        options = dataclasses.replace(options, monitor=_marked)
     try:
         result = run_primme(backend, H, options, callbacks)
     finally:
+        if H._comm.Get_rank() == 0 and _MATVEC_MARKS.get("calls"):
+            logger.info(
+                f"PRIMME matvec calls (start_offset,duration) s, solve wall start "
+                f"{time.strftime('%H:%M:%S', time.localtime(_started_wall))}.{int((_started_wall % 1) * 1000):03d}: "
+                + " ".join(
+                    f"({a - started:.3f},{b - a:.3f})"
+                    for a, b in _MATVEC_MARKS["calls"][:4]
+                )
+                + f" monitor_marks={[round(m - started, 3) for m in _MATVEC_MARKS.get('monitor', [])[:3]]}",
+                extra={"gpu_rank": 0},
+            )
+        if H._comm.Get_rank() == 0 and "first_entry" in _MATVEC_MARKS:
+            logger.info(
+                "PRIMME native setup (run_primme start to first matvec entry): %.3f s",
+                _MATVEC_MARKS["first_entry"] - started,
+                extra={"gpu_rank": 0},
+            )
         if callbacks.primme_comm is not None:
             callbacks.primme_comm.Free()
             callbacks.primme_comm = None
@@ -387,17 +422,35 @@ def _gpu_leg_callbacks(
     if options.ncv:
         _check_gpu_basis_fits(n_local, int(options.ncv), managed_basis)
     callbacks = SolverCallbacks(None, None)
+    timings = {}
+
+    def _lap(name, t0):
+        cupy.cuda.runtime.deviceSynchronize()
+        timings[name] = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
     callbacks.gpu_evecs = cupy.zeros(
         (n_local, int(options.k)), dtype=cupy.float64, order="F"
     )
+    _lap("evecs_zeros", t0)
     if v0_local is not None:
         callbacks.gpu_init_size = min(int(options.k), int(v0_local.shape[1]))
+        t0 = time.perf_counter()
         callbacks.gpu_evecs[:, : callbacks.gpu_init_size] = cupy.asarray(
             v0_local[:, : callbacks.gpu_init_size]
         )
+        _lap("v0_h2d", t0)
     if precond_diag_local is not None:
+        t0 = time.perf_counter()
         callbacks.gpu_precond = _make_gpu_precond(precond_diag_local, n_local)
+        _lap("precond_h2d", t0)
     callbacks.gpu_matvec = _make_gpu_block_matvec(H, n_local, stage=managed_basis)
+    logger.info(
+        "PRIMME GPU setup: rank_local n_local=%d "
+        + " ".join(f"{k}={v:.3f}s" for k, v in timings.items()),
+        n_local,
+        extra={"gpu_rank": 0},
+    )
     return callbacks
 
 
@@ -627,6 +680,14 @@ def _make_gpu_block_matvec(H, n_local: int, stage: bool = False):
     d_y = cupy.empty(int(n_local), dtype=cupy.float64) if stage else None
 
     def _block_matvec(x_ptr, ldx, y_ptr, ldy, block_size):
+
+        if "first_entry" not in _MATVEC_MARKS:
+            _MATVEC_MARKS["first_entry"] = time.perf_counter()
+        _t_in = time.perf_counter()
+        _block_matvec_body(x_ptr, ldx, y_ptr, ldy, block_size)
+        _MATVEC_MARKS.setdefault("calls", []).append((_t_in, time.perf_counter()))
+
+    def _block_matvec_body(x_ptr, ldx, y_ptr, ldy, block_size):
 
         cupy.cuda.runtime.deviceSynchronize()
         for j in range(block_size):
